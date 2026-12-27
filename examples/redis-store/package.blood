@@ -1,0 +1,11 @@
+Package {
+    name: "redis-store"
+    src: "src"
+    entry: "redis_store.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pool", source: .Blood }
+    ]
+}

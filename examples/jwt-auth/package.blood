@@ -1,0 +1,10 @@
+Package {
+    name: "jwt-auth"
+    src: "src"
+    entry: "jwt_auth.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "jwt", source: .Blood }
+    ]
+}

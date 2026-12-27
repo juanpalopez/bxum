@@ -1,0 +1,10 @@
+Package {
+    name: "templates"
+    src: "src"
+    entry: "templates.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "html", source: .Blood }
+    ]
+}
