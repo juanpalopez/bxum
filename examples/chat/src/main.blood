@@ -2,72 +2,59 @@
 /// Open http://localhost:3000 in two windows.
 namespace chat
 
-/// One person: what is said in the room goes to their channel.
-struct Seat { id: u64, inbox: std.sync.Sink<str> }
-
+/// The connections of the people in the room.
 pub struct Room { seats: Vec<Seat> = Vec.new_linear<Seat>(), last_id: u64 = 0 }
 
-/// How many messages may wait for one slow reader; it misses the ones after that.
-const BACKLOG: u64 = 64
+struct Seat { id: u64, sender: bxum.ws.Sender }
 
-fn enter(room: std.sync.Mutex<Room>, inbox: std.sync.Channel<str>) -> u64 {
-    room.with { mut r =>
+/// What a connection knows about its person.
+@derive(bind.Pack)
+struct Person { id: u64, name: str }
+
+fn enter(room: std.sync.Mutex<Room>, move sender: bxum.ws.Sender, name: str) -> Person {
+    let id = room.with { mut r =>
         r.last_id += 1
-        r.seats.push_linear(Seat { id: r.last_id, inbox: inbox.sink() })
+        r.seats.push_linear(Seat { id: r.last_id, sender })
         r.last_id
     }
+    say(room, "$name joined")
+    Person { id, name: name.clone() }
 }
 
-fn leave(room: std.sync.Mutex<Room>, id: u64) {
+fn leave(room: std.sync.Mutex<Room>, p: Person) {
     room.with { mut r =>
         for i in 0..r.seats.len_linear() {
-            if r.seats[i].id != id { continue }
+            if r.seats[i].id != p.id { continue }
             if (try r.seats.swap_remove(i)) is .Ok(seat) { free(move seat) }
             break
         }
     }
+    say(room, "${p.name} left")
 }
 
 fn free(move seat: Seat) {
-    let Seat { inbox, .. } = move seat
-    inbox.release()
+    let Seat { sender, .. } = move seat
+    sender.release()
 }
 
+/// Someone who reads too slowly misses what does not fit in their backlog.
 fn say(room: std.sync.Mutex<Room>, text: str) {
-    room.with { mut r => for seat in r.seats.view_linear() { let _ = seat.inbox.try_send(text.clone()) } }
-}
-
-/// One person's connection, from joining to leaving.
-fn talk(name: str, room: std.sync.Mutex<Room>, mut ws: bxum.ws.WebSocket) needs { std.sys.Net, std.sys.Poll } {
-    let inbox = std.sync.Channel.new<str>(BACKLOG)
-    let id = enter(room, inbox)
-    say(room, "$name joined")
-    // However the connection ended, the person is gone.
-    let _ = inbox.with_receiver { rx => try relay(name, room, mut ws, rx) }
-    leave(room, id)
-    std.sync.Channel.release(move inbox)
-    say(room, "$name left")
-}
-
-/// Passes on what the person writes, and writes what the room says.
-fn relay(name: str, room: std.sync.Mutex<Room>, mut ws: bxum.ws.WebSocket, said: std.sync.Receiver<str>)
-    needs { std.sys.Net, std.sys.Poll } fails { bxum.ws.WebSocketError } {
-    while true {
-        match ws.recv_select(said, .None)? {
-            .Message { message: .Text { text } } => say(room, "$name: $text"),
-            .Item { item } => ws.send(bxum.ws.Message.text(item))?,
-            .Message { .. } => {},
-            .Closed | .ChannelClosed | .Timeout => return,
-        }
-    }
+    room.with { mut r => for seat in r.seats.view_linear() { let _ = seat.sender.send_text(text) } }
 }
 
 @derive(bxum.Params)
 pub struct Guest { name: str = "somebody" }
 
-pub fn app(mut r: bxum.Router, room: std.sync.Mutex<Room>) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+pub fn app(mut r: bxum.Router, room: std.sync.Mutex<Room>) needs { std.sys.Net, std.tasks.Tasks } {
     r.get0("/", { => bxum.Html { text: PAGE } })
-    bxum.ws.websocket(mut r, "/ws", bxum.ws.WebSocketOptions {}, { (guest: bxum.Query<Guest>, mut ws: bxum.ws.WebSocket) -> () => talk(guest.value.name, room, mut ws) })
+    bxum.ws.websocket_events(
+        mut r,
+        "/ws",
+        bxum.ws.EventOptions {},
+        { (guest: bxum.Query<Guest>, mut ws: bxum.ws.EventSocket) -> Person => enter(room, ws.sender(), guest.value.name) },
+        { (mut p: Person, move m: bxum.ws.Message, mut _ws: bxum.ws.EventSocket) -> () => if m is .Text { text } { say(room, "${p.name}: $text") } },
+        { (p: Person) -> () => leave(room, p) },
+    )
     r.sse("/count", { (_u: (), mut events: bxum.Sse) -> () =>
         while events.send(bxum.SseEvent.new().data("${room.with { mut r => r.seats.len_linear() }}")) {
             if !events.wait(std.time.Duration { ns: 1_000_000_000 }) { break }

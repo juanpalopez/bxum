@@ -1,6 +1,9 @@
 // load NAME CONNECTIONS SECONDS METHOD PATH [JSON]: sends one request after another on each
 // connection to 127.0.0.1:3000, with a thread for each, and prints requests/s and latencies.
 // Exits 1 if anything but a 200 came back.
+//
+// load idle COUNT: opens COUNT WebSockets on /ws, sends a message on each and reads it back, says
+// so, and keeps them open until it is killed.
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
@@ -24,6 +27,13 @@ static long now_ns(void) {
     return t.tv_sec * 1000000000L + t.tv_nsec;
 }
 
+static int connect_to_server(void) {
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(3000), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
+    return connect(fd, (void *)&addr, sizeof addr) ? -1 : fd;
+}
+
 // Reads one response; answers whether it is a whole 200.
 static int read_response(int fd) {
     char buf[8192];
@@ -45,10 +55,8 @@ static int read_response(int fd) {
 
 static void *run(void *unused) {
     (void)unused;
-    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(3000), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
-    int fd = socket(AF_INET, SOCK_STREAM, 0), on = 1;
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
-    if (connect(fd, (void *)&addr, sizeof addr)) { atomic_fetch_add(&failed, 1); return 0; }
+    int fd = connect_to_server();
+    if (fd < 0) { atomic_fetch_add(&failed, 1); return 0; }
     long count = 0;
     while (!atomic_load_explicit(&stop, memory_order_relaxed)) {
         long start = now_ns();
@@ -68,7 +76,28 @@ static long percentile(long total, int p) {
     return BUCKETS;
 }
 
+static int idle(int count) {
+    static const char hello[] = "GET /ws HTTP/1.1\r\nhost: localhost\r\nconnection: upgrade\r\nupgrade: websocket\r\n"
+                                "sec-websocket-version: 13\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    static const char message[] = "\x81\x82\0\0\0\0hi"; // masked with zeros
+    int *fds = malloc(count * sizeof *fds);
+    char buf[1024];
+    for (int i = 0; i < count; i++) {
+        fds[i] = connect_to_server();
+        if (fds[i] < 0 || write(fds[i], hello, sizeof hello - 1) < 0) return perror("connect"), 1;
+        ssize_t n = read(fds[i], buf, sizeof buf);
+        if (n < 12 || strncmp(buf, "HTTP/1.1 101", 12)) return fprintf(stderr, "socket %d was not accepted\n", i), 1;
+    }
+    for (int i = 0; i < count; i++) if (write(fds[i], message, 8) != 8) return perror("write"), 1;
+    for (int i = 0; i < count; i++) if (read(fds[i], buf, 4) != 4 || memcmp(buf, "\x81\2hi", 4)) return fprintf(stderr, "no echo on socket %d\n", i), 1;
+    printf("%d WebSockets are open\n", count);
+    fflush(stdout);
+    pause();
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "idle")) return idle(atoi(argv[2]));
     if (argc < 6) return fprintf(stderr, "usage: load NAME CONNECTIONS SECONDS METHOD PATH [JSON]\n"), 2;
     int connections = atoi(argv[2]), seconds = atoi(argv[3]);
     const char *body = argc > 6 ? argv[6] : "";

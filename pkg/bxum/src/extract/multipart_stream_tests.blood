@@ -1,0 +1,110 @@
+namespace bxum
+
+/// What [[parts_of]] says, from a [[PartScanner]] that gets the body in pieces of `sizes`, in turn.
+priv fn scanned(body: [u8], sizes: [u64], limits: MultipartLimits = MultipartLimits {}) -> str {
+    let s = scan_parts("XX")
+    s.limits = limits
+    let out = ""
+    let head: Option<Part> = .None
+    let data = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let turn: u64 = 0
+    while true {
+        if s.stage is .Preamble | .Data {
+            let was_preamble = s.stage is .Preamble
+            scan_data(mut s, mut data)
+            if s.stage is .Delimiter {
+                if head is .Some(f) { out.push("${f.name ?? "-"}|${f.file_name ?? "-"}|${f.content_type ?? "-"}|${std.text.from_utf8_lossy(data)};") }
+                head = .None
+                data.clear()
+                continue
+            }
+            if was_preamble { data.clear() }
+        } else {
+            match try scan_head(mut s) {
+                .Ok(.Some(f)) => { head = .Some(f); continue },
+                .Ok(.None) => if s.stage is .Over { return out },
+                .Err(e) => return "$out!${e.message}",
+            }
+        }
+        // Never more than a piece, header fields that are not whole yet, or half a delimiter.
+        assert s.pending.len() <= limits.header_bytes + 4 + 65_536
+        if at == body.len() { return "$out!" }
+        let end = std.num.min(body.len(), at + sizes[turn % sizes.len()])
+        s.pending.push_bytes(body[at..end])
+        at = end
+        turn += 1
+    }
+    out
+}
+
+/// Up to the reason of a failure: a scanner may see one before the end of the body, or another.
+priv fn before_failure(report: str) -> str {
+    let at = std.bytes.find_byte(report, 0, report.len(), '!')
+    if at == report.len() { report.clone() } else { "${report[0..at]}!" }
+}
+
+test "multipart stream: every split gives the same parts" {
+    let body = "hello\r\n--XX \t\r\nContent-Disposition: form-data; name=\"a\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\n1\r\n--X\r\n-XX\r\r\n--XX\r\n\r\n\r\n--XX\r\nA: b\r\n\r\nend\r\n--XX--\r\nbye"
+    let want = parts_of(body)
+    assert want == "a|x.txt|text/plain|1\r\n--X\r\n-XX\r;-|-|-|;-|-|-|end;"
+    for size in 1..body.len() + 1 { assert scanned(body, [size]) == want }
+}
+
+test "multipart stream: what is cut or broken fails" {
+    let good = "${part_named("name=\"a\"", "one")}--XX--"
+    for n in 0..good.len() { assert scanned(good[0..n], [1]).contains("!") }
+    for bad in ["--XXY\r\n\r\n1\r\n--XX--", "--XX\n\n1\n--XX--", "--XX\r\nno colon\r\n\r\n1\r\n--XX--", "--XX-\r\n\r\n1\r\n--XX--", "--XX${" ".repeat(9_000)}\r\n\r\n1\r\n--XX--"] {
+        for size in [1u64, 7, 10_000] { assert scanned(bad, [size]).contains("!") }
+    }
+}
+
+test "multipart stream: limits" {
+    let two = "${part_named("name=a", "1")}${part_named("name=b", "2")}--XX--"
+    assert scanned(two, [3], MultipartLimits { parts: 1 }) == "a|-|-|1;!Request payload is too large"
+    assert scanned("--XX\r\n${"A: b\r\n".repeat(33)}\r\n1\r\n--XX--", [5]).contains("!")
+    for size in [1u64, 100_000] { assert scanned("--XX\r\nA: ${"b".repeat(9_000)}\r\n\r\n1\r\n--XX--", [size]).contains("!field headers exceed") }
+}
+
+test "multipart stream: hostile bodies give what the extractor gives" (seed: u64, mut random: std.Tape) {
+    let source: [u8] = "x\r\n--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\r\n--XX \r\n\r\n\r\n--XX\r\nB: c\r\n\r\n\r\n--X\r\n--XX--\r\n"
+    for _ in 0..40 {
+        let b = source.to_vec()
+        for _ in 0..random.pick(4) {
+            let at = random.pick(b.len())
+            let c = b"\r\n-X :\x00\xff"[random.pick(8)]
+            if random.pick(4) > 0 { b[at] = c } else { b.truncate(at + 1) }
+        }
+        let sizes = [random.pick(9) + 1, random.pick(30) + 1, 1]
+        assert before_failure(scanned(b, sizes)) == before_failure(parts_of(b))
+    }
+}
+
+priv fn upload_streamed(mut r: Router) needs { std.sys.Net, std.sys.Poll } {
+    r.receive_multipart(MethodFilter.POST, "/{word}", { (word: Path<str>, mut form: MultipartStream) -> Result<str, Rejection> => try {
+        let out = "${word.value}:"
+        while form.next_part()? is .Some(p) {
+            // A part that is not read is skipped.
+            if (p.name ?? "") == "skip" { continue }
+            out.push(" ${p.name ?? "-"}=${std.text.from_utf8_lossy(form.read_all(5)?)}")
+        }
+        out
+    } })
+}
+
+priv fn send_streamed(content_type: str, body: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    let req = Request.new(.Post, "/hi").with_header("content-type", content_type).with_body(body)
+    match try oneshot(move req, { mut r => upload_streamed(mut r) }) { .Ok(res) => "${res.status.as_u16()} ${res.text()}", .Err(_) => "no route" }
+}
+
+test "multipart stream: as a route" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let ours = "multipart/form-data; boundary=XX"
+        let body = "${part_named("name=a", "1")}${part_named("name=skip", "123456")}${part_named("name=b", "12345")}--XX--\r\n"
+        assert send_streamed(ours, body) == "200 hi: a=1 b=12345"
+        assert send_streamed(ours, "${part_named("name=a", "123456")}--XX--") == "413 Request payload is too large"
+        assert send_streamed(ours, "--XX\r\nContent-Disposition: form-data; name=a\r\n\r\n1") == "400 field \"a\" received with incomplete data"
+        assert send_streamed(ours, "") == "400 incomplete multipart stream"
+        assert send_streamed("text/plain", body) == "400 Invalid `boundary` for `multipart/form-data` request"
+    }
+}

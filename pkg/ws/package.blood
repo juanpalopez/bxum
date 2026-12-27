@@ -1,11 +1,14 @@
 /// `bxum.ws`: WebSockets, for a server and a client.
 Package {
     name: "bxum.ws"
-    version: "0.2.0"
+    version: "0.3.0"
     src: "src"
     caps: [.Fs, .Net, .Random, .Scheduler]
-    test_caps: [.Net, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+    ]
+    test_deps: [
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
     ]
 }

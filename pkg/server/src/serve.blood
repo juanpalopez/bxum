@@ -156,6 +156,7 @@ priv fn run_server(move listener: Listener, config: ServeConfig, stop: Stop, sto
         table,
         ready: std.sync.Channel.unbounded<Conn>(),
         back: std.sync.Channel.unbounded<Returned>(),
+        rings: std.sync.Channel.unbounded<u64>(),
         waker,
         draining: std.sync.Atomic.new(false),
         streams: std.sync.Atomic.new(0),
@@ -172,7 +173,9 @@ priv fn run_server(move listener: Listener, config: ServeConfig, stop: Stop, sto
         Vec.drain_with(move tasks) { move t => t.join_ok() }
     }
     attach_waker(stop, .None)
-    let Hub { ready, back, waker, .. } = move hub
+    let Hub { ready, back, rings, waker, .. } = move hub
+    std.sync.Channel.close(rings)
+    std.sync.Channel.release(move rings)
     std.sync.Channel.close_drain(move ready) { move c => close_conn(move c) }
     std.sync.Channel.close_drain(move back) { move b => if move b is .Paused { conn, .. } { close_conn(move conn) } }
     waker.release()
@@ -188,6 +191,8 @@ priv struct Hub {
     ready: std.sync.Channel<Conn>,
     /// Connections the workers are done with for now.
     back: std.sync.Channel<Returned>,
+    /// The tokens of connections that a [[bxum.TurnSender]] sent something on.
+    rings: std.sync.Channel<u64>,
     waker: std.sys.Waker,
     draining: std.sync.Atomic<bool>,
     streams: std.sync.Atomic<u64>,

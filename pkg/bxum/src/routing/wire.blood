@@ -74,6 +74,11 @@ pub fn Wire.inbox(w: Wire) -> [u8] { w.inbox.view_of() }
 /// Drops the first `count` bytes of the inbox.
 pub fn Wire.consume(mut w: Wire, count: u64) { w.inbox.consume(count) }
 
+/// Gives back the memory of an empty inbox that held more than `keep` bytes.
+pub fn Wire.trim(mut w: Wire, keep: u64) {
+    if w.inbox.is_empty() && w.inbox.cap() > keep { w.inbox = std.bytes.Bytes.new() }
+}
+
 /// Waits for more bytes and adds them to the inbox. Returns how many came, 0 once the peer is
 /// done sending.
 pub fn Wire.fill(mut w: Wire) -> u64 needs { std.sys.Net } {

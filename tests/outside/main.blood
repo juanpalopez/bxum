@@ -11,6 +11,14 @@ fn app(mut r: bxum.Router) needs { std.sys.Fs, std.sys.Net } {
         r.get("/ip", { (c: bxum.ConnectInfo) -> str => "from ${c.addr}" })
         bxum.extra.typed_get(mut r, { (u: UserPath) -> str => "user ${u.id}" })
         bxum.layers.serve_dir(mut r, "/static", "www")
+        bxum.ws.websocket_events(
+            mut r,
+            "/events",
+            bxum.ws.EventOptions {},
+            { (_u: (), mut ws: bxum.ws.EventSocket) -> bool => { ws.send_text("hello"); true } },
+            { (mut _s: bool, move _m: bxum.ws.Message, mut _ws: bxum.ws.EventSocket) -> () => () },
+            { (_s: bool) -> () => () },
+        )
         bxum.ws.websocket(mut r, "/ws", bxum.ws.WebSocketOptions {}, { (_u: (), mut _ws: bxum.ws.WebSocket) -> () => () })
     }
 }

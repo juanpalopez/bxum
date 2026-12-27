@@ -33,13 +33,23 @@ priv struct RoutePlace { scopes: Vec<u32> = [], leaf: u32 = 0 }
 @derive(Copy, Eq)
 priv enum Miss { NotFound, MethodNotAllowed }
 
+/// How a route's handler works.
+@derive(Copy, Eq, Show)
+pub enum RouteKind {
+    /// It gets a request whose body was read. [[Router.stream]] routes too.
+    Plain,
+    /// It reads the body itself ([[Router.receive]]).
+    Receives,
+    /// It runs in turns ([[Router.turns]]).
+    Turns,
+}
+
 priv struct RouteEndpoint {
     methods: MethodFilter,
     place: RoutePlace,
     body_limit: u64,
     miss_depth: u64,
-    /// Whether it is a [[Router.receive]] route.
-    receives: bool = false,
+    kind: RouteKind = RouteKind.Plain,
 }
 
 /// The fallbacks of one [[Router.nest]] prefix, or of the app (`prefix` empty).
@@ -80,8 +90,7 @@ pub struct RouteMatch {
     priv pattern: Option<str> = .None,
     /// How many body bytes the route takes.
     pub body_limit: u64 = DEFAULT_BODY_LIMIT,
-    /// Whether the handler reads the body itself ([[Router.receive]]).
-    pub receives: bool = false,
+    pub kind: RouteKind = RouteKind.Plain,
 }
 
 /// The body limit where no [[Router.body_limit]] is set: 2 MiB.
@@ -103,8 +112,11 @@ pub linear struct Router {
     priv is_streaming: bool = false,
     /// Where the body on `wire` stands, while a [[Router.receive]] route is answered.
     priv incoming: BodyProgress = BodyProgress {},
-    /// Whether the route being named is a [[Router.receive]] one.
-    priv names_receiver: bool = false,
+    /// The kind of the route being named.
+    priv names: RouteKind = RouteKind.Plain,
+    /// The connection's turn, while a [[Router.turns]] route takes one: none or one, on the heap,
+    /// as most requests have none. (A `Box` takes no linear value.)
+    priv turn: Vec<Turn> = Vec.new_linear<Turn>(),
     /// The scopes entered so far.
     priv scopes: Vec<u32> = [],
     priv next_scope: u32 = 0,
@@ -128,8 +140,9 @@ pub fn RouteTable.build(app: (mut Router) -> ()) -> RouteTable from {} fails { R
     }
     app(mut r)
     r.close_scope(false)
-    let Router { table, wire, .. } = move r
+    let Router { table, wire, turn, .. } = move r
     wire.forget()
+    release_turns(move turn)
     if table.error is .Some(e) { fail e.clone() }
     table.outer = table.outer_layers()
     table.inherit_fallbacks()
@@ -190,7 +203,7 @@ pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
             params: m.params,
             pattern: .Some(t.tree.pattern(m.entry).to_owned()),
             body_limit: e.body_limit,
-            receives: e.receives,
+            kind: e.kind,
         }
     }
     t.miss_at(path, .MethodNotAllowed, shared_scopes(endpoints), .Some(allow_of(endpoints)))
@@ -276,7 +289,8 @@ pub fn RouteMatch.answer_reading(m: RouteMatch, mut req: Request, mut body: Body
     app(mut r)
     let out = r.take_out()
     req = std.mem.replace(mut r.req, empty_request())
-    let Router { wire, incoming, .. } = move r
+    let Router { wire, incoming, turn, .. } = move r
+    release_turns(move turn)
     std.mem.replace(mut body.wire, move wire).forget()
     body.progress = incoming
     if req.method is .Connect && out.status.is_success() {
@@ -290,13 +304,20 @@ pub fn RouteMatch.answer_reading(m: RouteMatch, mut req: Request, mut body: Body
 /// Runs the streaming handler of the matched route on `wire`, and gives the wire back. `req` is the
 /// one that [[RouteMatch.answer]] left.
 pub fn RouteMatch.stream(m: RouteMatch, mut req: Request, move wire: Wire, app: (mut Router) -> ()) -> Wire {
+    let r = streaming_router(m, mut req)
+    std.mem.replace(mut r.wire, move wire).forget()
+    app(mut r)
+    let Router { wire, turn, .. } = move r
+    release_turns(move turn)
+    wire
+}
+
+/// The router that runs what follows the head of an answer.
+priv fn streaming_router(m: RouteMatch, mut req: Request) -> Router {
     if req.original is .Some(u) { req.uri = u.clone() }
     let r = m.router(mut req)
     r.is_streaming = true
-    std.mem.replace(mut r.wire, move wire).forget()
-    app(mut r)
-    let Router { wire, .. } = move r
-    wire
+    r
 }
 
 priv fn RouteMatch.router(m: RouteMatch, mut req: Request) -> Router {
@@ -360,7 +381,7 @@ priv fn Router.endpoint(r: Router, methods: MethodFilter, leaf: u32) -> RouteEnd
         place: RoutePlace { scopes: r.scopes.clone(), leaf },
         body_limit: r.body_limit,
         miss_depth: r.miss_depth ?? r.scopes.len(),
-        receives: r.names_receiver,
+        kind: r.names,
     }
 }
 
@@ -600,14 +621,19 @@ pub fn Router.stream<A: FromRequest>(
         if (try A.from_request(mut r.req)) is .Ok(a) { body(a, mut r.wire) }
         return
     }
-    // The body handler extracts again, so leave the request as it is.
+    answer_head(mut r, { (a: A) -> Response =>
+        let res = head(a)
+        if res.status.is_success() || res.status is .SwitchingProtocols { res.body = .Stream }
+        res
+    })
+}
+
+/// Answers with the head of a response whose rest another handler writes. That one extracts again,
+/// so the request is left as it is.
+priv fn answer_head<A: FromRequest>(mut r: Router, head: A -> Response from {}) {
     let kept = r.req.clone()
     r.out = .Some(match try A.from_request(mut r.req) {
-        .Ok(a) => {
-            let res = head(a)
-            if res.status.is_success() || res.status is .SwitchingProtocols { res.body = .Stream }
-            res
-        },
+        .Ok(a) => head(a),
         .Err(e) => e.into_response(),
     })
     r.req = kept

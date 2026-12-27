@@ -54,8 +54,8 @@ Two of axum's crates have no counterpart. Blood has no re-exports, so a separate
 To use them, name each package in `package.blood`, all at the same version, with the access it asks for in its own `package.blood`:
 
 ```blood
-Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.2.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
-Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.2.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.3.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
+Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.3.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
 ```
 
 ## How an app works
@@ -81,7 +81,8 @@ Handlers are plain blocking functions. They capture the app's state and use its 
 | `#[derive(Deserialize)]` for `Path`, `Query`, `Form` | `@derive(bxum.Params)` |
 | `#[derive(FromRequest)]`, `#[debug_handler]`, `#[derive(TypedPath)]` | `@derive(bxum.FromRequest)`, `@derive(bxum.Handler)`, `@derive(bxum.extra.TypedPath)` |
 | `Body::into_data_stream`, `BodyDataStream` | `r.receive(methods, path, handler)` with a `bxum.BodyStream` |
-| `WebSocketUpgrade` | `bxum.ws.websocket(mut r, path, options, body)` |
+| `Multipart` for big uploads | `r.receive_multipart(methods, path, handler)` with a `bxum.MultipartStream` |
+| `WebSocketUpgrade` | `bxum.ws.websocket_events(mut r, path, options, on_open, on_message, on_close)`, or `bxum.ws.websocket(mut r, path, options, body)` |
 | `Sse` | `r.sse(path, body)` |
 | `CookieJar`, `SignedCookieJar`, `PrivateCookieJar` | the same names |
 | tower-http's `ServeDir`, `CorsLayer`, `TraceLayer`, `CompressionLayer` | `bxum.layers.serve_dir`, `bxum.layers.cors`, `bxum.layers.trace_http`, `bxum.layers.compression` |
@@ -91,7 +92,13 @@ Handlers are plain blocking functions. They capture the app's state and use its 
 
 One task waits on all connections. A connection takes a worker only while its handler runs, so idle connections and slow clients cost a few kilobytes and no thread. The pool starts with one worker for each CPU and grows, up to 250, when handlers block. `bxum.server.ServeConfig` has the limits and timeouts.
 
-A stream, a WebSocket or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 250 less one for each CPU may be open at once, and more get a 503.
+A stream or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 250 less one for each CPU may be open at once, and more get a 503.
+
+### WebSockets
+
+`bxum.ws.websocket_events` calls a function when a client connects, for each message, and once when the connection is over. In between the connection holds no worker, only some 5 kB, so as many may be open as `ServeConfig.max_connections` allows (10,000 unless set). What the app wants to remember about a connection derives `bind.Pack`. Other tasks send on it with a `bxum.ws.Sender`; silent clients are pinged, and dropped when they do not answer. See `examples/chat`.
+
+`bxum.ws.websocket` runs one function for as long as the connection lasts, which reads more simply but keeps a worker, like a stream. It suits a few connections.
 
 SIGINT and SIGTERM stop the server: running requests get 30 seconds to finish.
 
@@ -102,7 +109,7 @@ Blood has no unwinding, so a trap in a handler (an index out of bounds, an overf
 ## What is different
 
 - HTTP/1.1 only, no HTTP/2 or TLS.
-- Extractors get a request body that was read as a whole, up to the route's limit (2 MiB unless set). A `r.receive` route reads it piece by piece instead. `Multipart` is not streamed.
+- Extractors get a request body that was read as a whole, up to the route's limit (2 MiB unless set). A `r.receive` route reads it piece by piece instead. `Multipart` holds the whole form as well; `r.receive_multipart` goes through the parts of a form of any size.
 - No tower: middleware is a function, and there is no `Service` to plug in.
 - `ConnectInfo` needs C's `getpeername`. An app that wants it depends on `bxum.peers` with `allow_ffi: true`, declares `ffi: Ffi {}` in its own package file, and provides `std.os.Libc` and `bxum.peers.Libc`. The rate limiter needs it too, to tell peers apart.
 - `SignedCookieJar` and `PrivateCookieJar` are made with `from_headers(headers, key)`, because an extractor cannot see the app's key.

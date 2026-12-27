@@ -16,6 +16,8 @@ priv struct Slot {
     waits_to_write: bool = false,
     can_read: bool = false,
     can_write: bool = false,
+    /// A [[bxum.TurnSender]] of the connection sent something.
+    has_mail: bool = false,
 }
 
 priv struct Reactor {
@@ -113,8 +115,14 @@ priv fn turn_reactor(mut r: Reactor, hub: Hub, stop: Stop) -> bool needs { Servi
     for e in events { r.on_event(e, hub) }
     r.events = events
     while hub.back.try_recv() is .Ok(b) { r.take_back(move b, hub) }
+    while hub.rings.try_recv() is .Ok(token) {
+        if r.slot_of(token) is .Some(at) {
+            r.slots[at].has_mail = true
+            r.dispatch(at, hub)
+        }
+    }
     let now = std.sys.Clock.now()
-    if r.open > 0 && now >= r.sweep_at { r.sweep(now) }
+    if r.open > 0 && now >= r.sweep_at { r.sweep(now, hub) }
     r.resume_accepting(now)
     r.watch_queue(hub, now)
     true
@@ -140,13 +148,19 @@ priv fn Reactor.on_event(mut r: Reactor, e: std.sys.PollEvent, hub: Hub) needs {
         if came && r.drain_until is .None { r.start_drain(hub) }
         return
     }
-    let at = e.token.raw & 0xffff_ffff
     // The wake channel's token names no slot either.
-    if at >= r.slots.len() || r.slots[at].generation.to_u64() != e.token.raw >> 32 || !r.slots[at].is_used { return }
+    let .Some(at) = r.slot_of(e.token.raw) else { return }
     let failed = e.hangup || e.error
     if e.readable || failed { r.slots[at].can_read = true }
     if e.writable || failed { r.slots[at].can_write = true }
     r.dispatch(at, hub)
+}
+
+/// The slot of the connection with `token`, if that one is still open.
+priv fn Reactor.slot_of(r: Reactor, token: u64) -> Option<u64> {
+    let at = token & 0xffff_ffff
+    if at >= r.slots.len() || r.slots[at].generation.to_u64() != token >> 32 || !r.slots[at].is_used { return .None }
+    .Some(at)
 }
 
 /// Hands the connection in slot `at` to a worker if it is here and what it waits for came.
@@ -155,8 +169,9 @@ priv fn Reactor.dispatch(mut r: Reactor, at: u64, hub: Hub) needs { std.sys.Net,
         if !r.slots[at].can_write || r.slots[at].conn is .None { return }
         r.slots[at].can_write = false
     } else {
-        if !r.slots[at].can_read || r.slots[at].conn is .None { return }
+        if !(r.slots[at].can_read || r.slots[at].has_mail) || r.slots[at].conn is .None { return }
         r.slots[at].can_read = false
+        r.slots[at].has_mail = false
     }
     if std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) { send_ready(hub, move c) }
 }
@@ -180,6 +195,8 @@ priv fn Reactor.take_back(mut r: Reactor, move b: Returned, hub: Hub) needs { st
                 close_conn(move conn)
                 return r.free_slot(at)
             }
+            // Its handler is told that the server stops, once what it sends now is out.
+            if r.drain_until is .Some && !conn.talk.is_empty_linear() && pause is .Read { return send_ready(hub, move conn) }
             r.slots[at].waits_to_write = pause is .Write
             if std.mem.replace(mut r.slots[at].conn, .Some(conn)) is .Some(old) { close_conn(move old) }
             r.dispatch(at, hub)
@@ -232,7 +249,7 @@ priv fn Reactor.add_conn(mut r: Reactor, move fd: std.os.Fd) needs { std.sys.Net
     r.open += 1
     let peer = Peers.of(fd)
     // A new connection gets as long as an idle one to send its first byte.
-    let conn = Conn { wire: bxum.Wire.of_socket(move fd, std.bytes.Bytes.new()), slot: at, peer, deadline: now + NEW_CONN_NS }
+    let conn = Conn { wire: bxum.Wire.of_socket(move fd, std.bytes.Bytes.new()), slot: at, generation, peer, deadline: now + NEW_CONN_NS }
     let old = std.mem.replace(mut r.slots[at], Slot { generation, is_used: true, conn: .Some(conn) })
     let Slot { conn: gone, .. } = move old
     if move gone is .Some(c) { close_conn(move c) }
@@ -255,12 +272,18 @@ priv fn Reactor.resume_accepting(mut r: Reactor, now: u64) needs { std.sys.Poll 
     }
 }
 
-/// Closes the waiting connections whose time is up.
-priv fn Reactor.sweep(mut r: Reactor, now: u64) needs { std.sys.Net, std.sys.Fs } {
+/// Closes the waiting connections whose time is up. One with a [[Talk]] goes to a worker, as its
+/// handler has a say in it.
+priv fn Reactor.sweep(mut r: Reactor, now: u64, hub: Hub) needs { std.sys.Net, std.sys.Fs } {
     r.sweep_at = now + r.sweep_every
     for at in 0..r.slots.len() {
         let is_late = if r.slots[at].conn is .Some(c) { c.deadline <= now } else { false }
         if is_late && std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) {
+            if !c.talk.is_empty_linear() {
+                c.cause = .Some(if r.slots[at].waits_to_write { .Lost } else { .Quiet })
+                send_ready(hub, move c)
+                continue
+            }
             time_out_conn(move c)
             r.free_slot(at)
         }
@@ -274,7 +297,11 @@ priv fn Reactor.start_drain(mut r: Reactor, hub: Hub) needs { std.sys.Net, std.s
     r.is_accepting = true
     if std.mem.replace(mut r.listener, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     for at in 0..r.slots.len() {
-        let idle = if r.slots[at].conn is .Some(c) { is_idle(c) } else { false }
+        let (idle, talks) = if r.slots[at].conn is .Some(c) { (is_idle(c), c.stage is .Turn { .. }) } else { (false, false) }
+        if talks && std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) {
+            send_ready(hub, move c)
+            continue
+        }
         if idle && std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) {
             close_conn(move c)
             r.free_slot(at)

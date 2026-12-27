@@ -1,0 +1,209 @@
+/// Connections that outlive their request without holding a worker.
+///
+/// A [[Router.stream]] handler is one call that lasts as long as its connection. A
+/// [[Router.turns]] handler is called again for everything that happens: each call is a turn, and
+/// between turns the server keeps the connection as it keeps an idle one. What the handler wants to
+/// find again it puts in the [[Turn]], as bytes, since Blood has no box for a value of any type. It
+/// writes to [[Turn.out]], never to the socket, so a slow peer holds no worker either; no further
+/// turn comes before that was sent.
+///
+/// `bxum.ws.websocket_events` is built on this, and is what an app wants.
+namespace bxum
+
+/// Why a turn takes place.
+@derive(Copy, Eq, Show)
+pub enum TurnCause {
+    /// The request was accepted. The only turn that sees it.
+    Open,
+    /// Bytes came from the peer.
+    Bytes,
+    /// A [[TurnSender]] sent something.
+    Mail,
+    /// The peer was silent for [[Turn.quiet_after]].
+    Quiet,
+    /// The server stops: the last turn, whose output is still sent.
+    Stopping,
+    /// The connection is gone: the last turn, whose output is dropped.
+    Lost,
+}
+
+/// What a connection keeps from one turn to the next.
+pub linear struct Turn {
+    pub cause: TurnCause = TurnCause.Open,
+    /// The handler's own, for the next turn.
+    pub state: Vec<u8> = [],
+    /// Also the handler's own: a message that has not come in full, which is never copied.
+    pub partial: std.bytes.Bytes,
+    /// What to send after this turn.
+    pub out: std.bytes.Bytes,
+    /// Set by the handler in its last turn: the connection closes once `out` was sent.
+    pub is_over: bool = false,
+    /// Set by the handler that left some of the inbox for another turn, to have `out` sent first.
+    pub wants_more: bool = false,
+    /// After how many nanoseconds without a byte from the peer a [[TurnCause.Quiet]] turn comes.
+    pub quiet_after: Option<u64> = .None,
+    priv mailbox: Option<Mailbox> = .None,
+    priv bell: Option<Bell> = .None,
+}
+
+priv struct Mail { bytes: Vec<u8>, is_last: bool }
+
+/// The sink is the connection's own: a channel closes with its last one.
+priv linear struct Mailbox { channel: std.sync.Channel<Mail>, sink: std.sync.Sink<Mail> }
+
+/// For a server: the first turn of a connection that `bell` wakes.
+pub fn Turn.new(move bell: Option<Bell>) -> Turn { Turn { partial: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), bell } }
+
+pub fn Turn.release(move t: Turn) {
+    let Turn { mailbox, bell, .. } = move t
+    release_mailbox(move mailbox)
+    if move bell is .Some(b) { b.release() }
+}
+
+priv fn release_mailbox(move mailbox: Option<Mailbox>) {
+    if move mailbox is .Some(m) {
+        let Mailbox { channel, sink } = move m
+        std.sync.Channel.close(channel)
+        sink.release()
+        std.sync.Channel.release(move channel)
+    }
+}
+
+/// Lets other tasks send on this connection. At most `backlog` messages wait to be sent, for all
+/// its senders; the first call decides.
+pub fn Turn.sender(mut t: Turn, backlog: u64) -> TurnSender {
+    let bell: Option<Bell> = if t.bell is .Some(b) { .Some(b.share()) } else { .None }
+    let mailbox = match std.mem.replace(mut t.mailbox, .None) {
+        .Some(m) => m,
+        .None => {
+            let channel = std.sync.Channel.new<Mail>(std.num.max(backlog, 1))
+            let sink = channel.sink()
+            Mailbox { channel, sink }
+        },
+    }
+    let sink = mailbox.sink.share()
+    release_mailbox(std.mem.replace(mut t.mailbox, .Some(mailbox)))
+    TurnSender { sink, bell }
+}
+
+/// Whether senders left something.
+pub fn Turn.has_mail(t: Turn) -> bool { if t.mailbox is .Some(m) { m.channel.len() > 0 } else { false } }
+
+/// Moves what senders left to `out`, until that holds `enough` bytes. The one that was sent as the
+/// last ends the connection.
+pub fn Turn.take_mail(mut t: Turn, enough: u64) {
+    let .Some(m) = t.mailbox else { return }
+    while !t.is_over && t.out.len() < enough {
+        let .Ok(mail) = m.channel.try_recv() else { return }
+        t.out.push_bytes(mail.bytes)
+        t.is_over = mail.is_last
+    }
+}
+
+/// What came of sending from another task.
+@derive(Copy, Eq, Show)
+pub enum Sent {
+    /// It will be sent, unless the connection breaks first.
+    Queued,
+    /// The peer is slow and the backlog is full; nothing was sent.
+    Full,
+    /// The connection is over.
+    Gone,
+}
+
+/// Sends on a connection from any task, for as long as wanted: it may outlive the connection, and
+/// the server.
+pub linear struct TurnSender { priv sink: std.sync.Sink<Mail>, priv bell: Option<Bell> }
+
+/// Never waits. Nothing is sent after something that `is_last`.
+pub fn TurnSender.send(s: TurnSender, move bytes: Vec<u8>, is_last: bool) -> Sent {
+    match s.sink.try_send(Mail { bytes, is_last }) {
+        .Ok(_) => {
+            if s.bell is .Some(b) { b.ring() }
+            .Queued
+        },
+        .Err(.Full { .. }) => .Full,
+        .Err(.Closed { .. }) => .Gone,
+    }
+}
+
+pub fn TurnSender.share(s: TurnSender) -> TurnSender {
+    let bell: Option<Bell> = if s.bell is .Some(b) { .Some(b.share()) } else { .None }
+    TurnSender { sink: s.sink.share(), bell }
+}
+
+pub fn TurnSender.release(move s: TurnSender) {
+    let TurnSender { sink, bell } = move s
+    sink.release()
+    if move bell is .Some(b) { b.release() }
+}
+
+/// How a [[TurnSender]] tells the server which connection has mail.
+pub linear struct Bell { priv rings: std.sync.Sink<u64>, priv waker: std.sys.Waker, priv token: u64 }
+
+/// For a server: puts `token` on `rings`, then wakes the task that reads them.
+pub fn Bell.new(move rings: std.sync.Sink<u64>, move waker: std.sys.Waker, token: u64) -> Bell { Bell { rings, waker, token } }
+
+priv fn Bell.ring(b: Bell) {
+    let _ = b.rings.try_send(b.token)
+    b.waker.wake()
+}
+
+priv fn Bell.share(b: Bell) -> Bell { Bell { rings: b.rings.share(), waker: b.waker.share(), token: b.token } }
+
+priv fn Bell.release(move b: Bell) {
+    let Bell { rings, waker, .. } = move b
+    rings.release()
+    waker.release()
+}
+
+/// Answers `methods` on `path` with a handler that runs in turns: see the top of this file. When
+/// `head` answers `101 Switching Protocols`, `run` is called with the extractor for the first
+/// turn, then without it for each later one; it takes what the peer sent from the wire's inbox and
+/// writes to [[Turn.out]]. Any other answer is sent as it is. Middleware sees the head only.
+pub fn Router.turns<A: FromRequest>(
+    mut r: Router,
+    methods: MethodFilter,
+    path: str,
+    head: A -> Response from {},
+    run: (mut Turn, mut Wire, Option<A>) -> (),
+) {
+    r.names = .Turns
+    let is_wanted = reaches_route(mut r, methods, path)
+    r.names = .Plain
+    if !is_wanted { return }
+    if !r.is_streaming { return answer_head(mut r, { (a: A) -> Response =>
+        let res = head(a)
+        if res.status is .SwitchingProtocols { res.body = .Stream }
+        res
+    }) }
+    let .Ok(turn) = try r.turn.pop_linear() else { return }
+    if turn.cause is .Open {
+        match try A.from_request(mut r.req) {
+            .Ok(a) => run(mut turn, mut r.wire, .Some(a)),
+            .Err(_) => { turn.is_over = true },
+        }
+    } else {
+        run(mut turn, mut r.wire, .None)
+    }
+    r.turn.push_linear(move turn)
+}
+
+priv fn release_turns(move turns: Vec<Turn>) { Vec.drain_with(move turns) { move t => t.release() } }
+
+/// For a server: runs one turn of the matched [[Router.turns]] route, on what is in the inbox of
+/// `wire`. `req` is the one that [[RouteMatch.answer]] left for the first turn, and any for the
+/// others.
+pub fn RouteMatch.take_turn(m: RouteMatch, mut req: Request, mut turn: Turn, mut wire: Wire, app: (mut Router) -> ()) {
+    let r = streaming_router(m, mut req)
+    std.mem.replace(mut r.wire, std.mem.replace(mut wire, Wire {})).forget()
+    r.turn.reserve(1)
+    r.turn.push_linear(std.mem.replace(mut turn, Turn.new(.None)))
+    app(mut r)
+    let Router { wire: used_wire, turn: used_turn, .. } = move r
+    std.mem.replace(mut wire, move used_wire).forget()
+    Vec.drain_with(move used_turn) { move t => std.mem.replace(mut turn, move t).release() }
+}
+
+/// The target alone, which is all that [[RouteMatch.take_turn]] needs after the first turn.
+pub fn RouteMatch.target(m: RouteMatch) -> RouteMatch { RouteMatch { place: m.place.clone(), kind: m.kind } }

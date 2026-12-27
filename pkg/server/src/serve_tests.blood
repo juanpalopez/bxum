@@ -5,6 +5,9 @@ priv fn served_app(mut r: bxum.Router, gate: std.sync.Latch) needs { std.sys.Net
     r.body_limit(1_000_000) { mut r =>
         r.receive(bxum.MethodFilter.POST, "/count", { (_u: (), mut body: bxum.BodyStream) -> Result<str, bxum.Rejection> => try count_body(mut body) })
     }
+    r.body_limit(3_000_000) { mut r =>
+        r.receive_multipart(bxum.MethodFilter.POST, "/form", { (_u: (), mut form: bxum.MultipartStream) -> Result<str, bxum.Rejection> => try count_parts(mut form) })
+    }
     r.receive(bxum.MethodFilter.POST, "/ignore", { (_u: (), mut _body: bxum.BodyStream) -> str => "ignored" })
     r.stream(
         bxum.MethodFilter.GET,
@@ -52,6 +55,36 @@ priv fn count_body(mut body: bxum.BodyStream) -> str needs { std.sys.Net, std.sy
     }
     "$count bytes"
 }
+
+/// The name and size of each part; one named `skip` is not read.
+priv fn count_parts(mut form: bxum.MultipartStream) -> str needs { std.sys.Net, std.sys.Poll } fails { bxum.Rejection } {
+    let out = ""
+    let piece = std.bytes.Bytes.new()
+    while form.next_part()? is .Some(part) {
+        let count: u64 = 0
+        while (part.name ?? "") != "skip" && form.read(mut piece)? {
+            count += piece.len()
+            piece.clear()
+        }
+        out.push("${part.name ?? "-"} $count;")
+    }
+    out
+}
+
+test "receive: a form from the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            let body = "${form_part("a", 1)}${form_part("skip", 300_000)}${form_part("b", 500_000)}--XX--\r\n"
+            let head = "POST /form HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=XX\r\nContent-Length: "
+            // The connection goes on after a form that was read to its end.
+            assert talk(port, "$head${body.len()}\r\n\r\n$body${ask_text("GET / HTTP/1.1")}")?.contains("||a 3;skip 0;b 1500000;HTTP/1.1 200 OK|")
+            assert talk(port, "$head${body.len() - 9}\r\nConnection: close\r\n\r\n${body[0..body.len() - 9]}")?.starts_with("HTTP/1.1 400 ")
+            assert talk(port, "${head}4000000\r\n\r\n--XX")?.starts_with("HTTP/1.1 413 ")
+        } }?
+    }
+}
+
+priv fn form_part(name: str, size: u64) -> str { "--XX\r\nContent-Disposition: form-data; name=$name\r\n\r\n${"\r\n-".repeat(size)}\r\n" }
 
 test "receive: without a server" {
     provide { std.sys.Net.Live, std.sys.Poll.Live } {

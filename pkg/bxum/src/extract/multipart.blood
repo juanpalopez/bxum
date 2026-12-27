@@ -23,8 +23,8 @@ pub struct MultipartLimits {
 ///     })
 ///
 /// The extractor rejects a request whose `Content-Type` is not `multipart/form-data` with a
-/// usable `boundary`. The body is already in memory, so parts are not streamed: each [[Field]]
-/// holds its bytes.
+/// usable `boundary`. The body is already in memory, and each [[Field]] holds its bytes. For
+/// uploads too big for that, see [[Router.receive_multipart]].
 pub struct Multipart {
     priv body: Vec<u8>,
     /// `--` and the boundary: what starts every delimiter line.
@@ -60,16 +60,19 @@ pub fn Field.text(f: Field) -> str { std.text.from_utf8_lossy(f.bytes) }
 
 impl FromRequest for Multipart {
     fn from_request(mut req: Request) -> Multipart fails { Rejection } {
-        let boundary: Option<str> = match req.headers.get("content-type") { .Some(ct) => multipart_boundary(ct), .None => .None }
-        let .Some(boundary) = boundary else {
-            fail Rejection.new(.InvalidBoundary, "Invalid `boundary` for `multipart/form-data` request")
-        }
+        let boundary = require_boundary(req)?
         let body = try { req.take_body()? } catch {
             Rejection { kind: .BodyTooLarge, .. } => fail Rejection.new(.BodyTooLarge, "Request payload is too large"),
             e => fail e,
         }
         Multipart { body, dash_boundary: "--${boundary}" }
     }
+}
+
+/// The boundary the request's `Content-Type` names.
+priv fn require_boundary(req: Request) -> str fails { Rejection } {
+    let boundary: Option<str> = match req.headers.get("content-type") { .Some(ct) => multipart_boundary(ct), .None => .None }
+    boundary ?? fail Rejection.new(.InvalidBoundary, "Invalid `boundary` for `multipart/form-data` request")
 }
 
 /// A multipart body from its bytes and boundary, for reading one outside a handler.
@@ -122,29 +125,26 @@ pub fn Multipart.read_field(m: Multipart, mut cursor: MultipartCursor) -> Option
         let window = std.num.min(len, p + m.limits.header_bytes + 4)
         let end = std.bytes.find(body, p, window, "\r\n\r\n")
         if end == window {
-            let message = if window < len { "field headers exceed the size limit: ${m.limits.header_bytes} bytes" } else { "failed to read field complete headers" }
-            fail multipart_error(message)
+            fail if window < len { headers_too_long(m.limits) } else { multipart_error("failed to read field complete headers") }
         }
         read_part_headers(body[p..end + 2], m.limits.headers, mut headers)?
         data = end + 4
     }
-    let disposition = match headers.get("content-disposition") { .Some(v) => Disposition.parse(v), .None => Disposition {} }
+    let Part { name, file_name, content_type, headers } = part_of_headers(move headers)
     let end = std.bytes.find(body, data, len, "\r\n${m.dash_boundary}")
-    if end == len {
-        let message = match disposition.name {
-            .Some(n) => "field \"${n}\" received with incomplete data",
-            .None => "field received with incomplete data",
-        }
-        fail multipart_error(message)
-    }
+    if end == len { fail part_broke_off(name) }
     cursor.next = .Some(end + 2)
-    let content_type: Option<str> = match headers.get("content-type") { .Some(v) => .Some(v.to_owned()), .None => .None }
-    .Some(Field {
-        name: disposition.name,
-        file_name: disposition.file_name,
-        content_type,
-        headers,
-        bytes: body[data..end].to_vec(),
+    .Some(Field { name, file_name, content_type, headers, bytes: body[data..end].to_vec() })
+}
+
+priv fn headers_too_long(limits: MultipartLimits) -> Rejection {
+    multipart_error("field headers exceed the size limit: ${limits.header_bytes} bytes")
+}
+
+priv fn part_broke_off(name: Option<str>) -> Rejection {
+    multipart_error(match name {
+        .Some(n) => "field \"${n}\" received with incomplete data",
+        .None => "field received with incomplete data",
     })
 }
 
@@ -236,7 +236,7 @@ priv fn next_param(text: str, mut at: u64) -> Option<HeaderParam> {
 /// What a part's `Content-Disposition` says.
 priv struct Disposition { name: Option<str> = .None, file_name: Option<str> = .None }
 
-priv fn Disposition.parse(value: str) -> Disposition {
+priv fn parse_disposition(value: str) -> Disposition {
     let d = Disposition {}
     let extended: Option<str> = .None
     let at = std.bytes.find_byte(value, 0, value.len(), ';')

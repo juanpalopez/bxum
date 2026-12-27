@@ -5,7 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 server=
-trap '[[ -z $server ]] || kill "$server" 2>/dev/null; rm -rf "$work"' EXIT
+sockets=
+trap 'kill $server $sockets 2>/dev/null || true; rm -rf "$work"' EXIT
+ulimit -n "$(ulimit -Hn)"
 seconds=${SECONDS_EACH:-3}
 
 "${CC:-cc}" -O2 -pthread -D_GNU_SOURCE tests/bench/load.c -o "$work/load"
@@ -18,4 +20,11 @@ for connections in 1 64 512; do
     "$work/load" "JSON" "$connections" "$seconds" POST /orders '{"id":1,"item":"tea","count":3}'
     "$work/load" "1,000 routes" "$connections" "$seconds" GET /routes/999/7
 done
-grep VmHWM "/proc/$server/status"
+# The same with idle WebSockets beside it.
+state() { echo "server: $(awk '/^VmRSS/ { print $2 " kB" } /^Threads/ { print $2 " threads" }' "/proc/$server/status" | paste -sd ' ')"; }
+state
+"$work/load" idle "${IDLE_SOCKETS:-5000}" &
+sockets=$!
+sleep 3
+state
+"$work/load" "text" 64 "$seconds" GET /

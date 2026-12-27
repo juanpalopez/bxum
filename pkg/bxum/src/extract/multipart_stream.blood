@@ -1,0 +1,222 @@
+/// `multipart/form-data` bodies read from the socket piece by piece, so that a big upload never
+/// sits in memory.
+namespace bxum
+
+/// What a part of a [[MultipartStream]] says about itself, before its data.
+pub struct Part {
+    /// The `name` of its `Content-Disposition`.
+    pub name: Option<str>,
+    /// The `filename*` (RFC 5987) or else the `filename` of its `Content-Disposition`. The client
+    /// chose it: never use it as a path.
+    pub file_name: Option<str>,
+    /// Its `Content-Type`.
+    pub content_type: Option<str>,
+    /// All its header fields.
+    pub headers: HeaderMap,
+}
+
+priv fn part_of_headers(move headers: HeaderMap) -> Part {
+    let Disposition { name, file_name } = match headers.get("content-disposition") { .Some(v) => parse_disposition(v), .None => Disposition {} }
+    let content_type: Option<str> = match headers.get("content-type") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    Part { name, file_name, content_type, headers }
+}
+
+/// Where a [[PartScanner]] is in the body.
+@derive(Copy, Eq, Show)
+priv enum PartStage {
+    /// Before the first delimiter.
+    Preamble,
+    /// In a part's data.
+    Data,
+    /// After a delimiter's boundary.
+    Delimiter,
+    /// In a part's header fields.
+    Headers,
+    /// After the closing delimiter.
+    Over,
+}
+
+/// Splits a body that arrives in pieces, without I/O. It keeps at most one piece, a part's header
+/// fields or the start of a delimiter.
+priv struct PartScanner {
+    /// CRLF, `--` and the boundary.
+    delimiter: str,
+    limits: MultipartLimits = MultipartLimits {},
+    /// What arrived and was not used.
+    pending: std.bytes.Bytes,
+    stage: PartStage = PartStage.Preamble,
+    parts: u64 = 0,
+}
+
+priv fn scan_parts(boundary: str) -> PartScanner {
+    // The first delimiter may start the body, without the line break before it.
+    let pending = std.bytes.Bytes.new()
+    pending.push_str("\r\n")
+    PartScanner { delimiter: "\r\n--$boundary", pending }
+}
+
+/// Moves the data up to the next delimiter to `into`, or up to where one could still start.
+/// Goes on to the delimiter once it is there.
+priv fn scan_data(mut s: PartScanner, mut into: std.bytes.Bytes) {
+    let all = s.pending.view_of()
+    let at = std.bytes.find(all, 0, all.len(), s.delimiter)
+    let is_there = at < all.len()
+    let n = if is_there { at } else { all.len().saturating_sub(s.delimiter.len() - 1) }
+    into.push_bytes(all[0..n])
+    s.pending.consume(if is_there { n + s.delimiter.len() } else { n })
+    if is_there { s.stage = .Delimiter }
+}
+
+/// Reads what follows a boundary: `.None` until all of it is there. Ends on [[PartStage.Data]]
+/// with the part, or on [[PartStage.Over]].
+priv fn scan_head(mut s: PartScanner) -> Option<Part> fails { Rejection } {
+    if s.stage is .Delimiter {
+        let b = s.pending.view_of()
+        if b.len() < 2 { return .None }
+        if b[0] == '-' && b[1] == '-' {
+            s.stage = .Over
+            return .None
+        }
+        // Transport padding, then the line break.
+        let p: u64 = 0
+        while p < b.len() && (b[p] == ' ' || b[p] == '\t') { p += 1 }
+        if p > s.limits.header_bytes || (p < b.len() && b[p] != '\r') || (b.len() - p >= 2 && b[p + 1] != '\n') {
+            fail multipart_error("incomplete multipart stream")
+        }
+        if b.len() - p < 2 { return .None }
+        s.pending.consume(p + 2)
+        s.parts += 1
+        if s.parts > s.limits.parts { fail Rejection.new(.BodyTooLarge, "Request payload is too large") }
+        s.stage = .Headers
+    }
+    let b = s.pending.view_of()
+    if b.len() < 2 { return .None }
+    let headers = HeaderMap.new()
+    if b[0] == '\r' && b[1] == '\n' {
+        s.pending.consume(2)
+    } else {
+        let window = std.num.min(b.len(), s.limits.header_bytes + 4)
+        let end = std.bytes.find(b, 0, window, "\r\n\r\n")
+        if end == window {
+            if window < b.len() { fail headers_too_long(s.limits) }
+            return .None
+        }
+        read_part_headers(b[0..end + 2], s.limits.headers, mut headers)?
+        s.pending.consume(end + 4)
+    }
+    s.stage = .Data
+    .Some(part_of_headers(move headers))
+}
+
+/// The body of a request to a [[Router.receive_multipart]] route: go to the first part with
+/// [[MultipartStream.next_part]], read its data, go on to the next. Every call fails when the body
+/// breaks the multipart syntax or a limit, and as [[BodyStream.read]] does.
+pub struct MultipartStream {
+    priv body: BodyStream,
+    priv scanner: PartScanner,
+    /// The current part's name, for errors.
+    priv name: Option<str> = .None,
+}
+
+/// Sets limits besides the route's body limit. Call it before the first part.
+pub fn MultipartStream.set_limits(mut m: MultipartStream, limits: MultipartLimits) { m.scanner.limits = limits }
+
+/// Goes to the next part, past what was not read of this one, or answers `.None` after the last.
+pub fn MultipartStream.next_part(mut m: MultipartStream) -> Option<Part> needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    let skipped = std.bytes.Bytes.new()
+    while m.scanner.stage is .Preamble | .Data {
+        scan_data(mut m.scanner, mut skipped)
+        skipped.clear()
+        if m.scanner.stage is .Preamble | .Data { m.receive()? }
+    }
+    while !(m.scanner.stage is .Over) {
+        if scan_head(mut m.scanner)? is .Some(part) {
+            m.name = part.name.clone()
+            return .Some(part)
+        }
+        if !(m.scanner.stage is .Over) { m.receive()? }
+    }
+    // An epilogue, usually one line break, is dropped, so that the connection can go on.
+    while m.body.read(mut skipped)? { skipped.clear() }
+    .None
+}
+
+/// Waits for the next piece of the current part's data and adds it to `into`: about 64 KiB at
+/// most. Answers false once the part is over.
+pub fn MultipartStream.read(mut m: MultipartStream, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    let before = into.len()
+    while m.scanner.stage is .Data {
+        scan_data(mut m.scanner, mut into)
+        if into.len() > before { return true }
+        if m.scanner.stage is .Data { m.receive()? }
+    }
+    false
+}
+
+/// The rest of the current part's data, if it is at most `limit` bytes; a longer one is a `413`.
+pub fn MultipartStream.read_all(mut m: MultipartStream, limit: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    let out = std.bytes.Bytes.new()
+    while m.read(mut out)? { if out.len() > limit { fail Rejection.new(.BodyTooLarge, "Request payload is too large") } }
+    out.into_vec()
+}
+
+/// Writes the rest of the current part's data to the file `fd`, and answers how many bytes that
+/// were.
+pub fn MultipartStream.copy_to(mut m: MultipartStream, fd: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let piece = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while m.read(mut piece)? {
+        std.sys.Fs.write_all(fd, piece.view_of())?
+        count += piece.len()
+        piece.clear()
+    }
+    count
+}
+
+/// Waits for more of the body.
+priv fn MultipartStream.receive(mut m: MultipartStream) needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    if m.body.read(mut m.scanner.pending)? { return }
+    fail match m.scanner.stage {
+        .Data => part_broke_off(m.name),
+        .Headers => multipart_error("failed to read field complete headers"),
+        _ => multipart_error("incomplete multipart stream"),
+    }
+}
+
+/// [[Router.receive]] for `multipart/form-data` bodies: `handler` goes through the parts as they
+/// arrive. A request whose `Content-Type` is not that, with a usable `boundary`, is rejected.
+///
+///     r.body_limit(10_000_000_000) { mut r =>
+///         r.receive_multipart(MethodFilter.POST, "/files", { (_u: (), mut form: bxum.MultipartStream) -> Result<str, bxum.Rejection> => try {
+///             let size: u64 = 0
+///             let piece = std.bytes.Bytes.new()
+///             while form.next_part()? is .Some(part) {
+///                 if part.file_name is .None { continue }
+///                 while form.read(mut piece)? { size += piece.len(); piece.clear() }
+///             }
+///             "$size bytes"
+///         } })
+///     }
+pub fn Router.receive_multipart<A: FromRequest, R: IntoResponse>(
+    mut r: Router,
+    methods: MethodFilter,
+    path: str,
+    handler: (A, mut MultipartStream) -> R,
+) {
+    r.receive(methods, path, { (given: (MultipartBoundary, A), mut body: BodyStream) -> Response =>
+        let empty = BodyStream { wire: Wire {}, progress: BodyProgress {} }
+        let form = MultipartStream { body: std.mem.replace(mut body, move empty), scanner: scan_parts(given.0.text) }
+        let res = handler(given.1, mut form).into_response()
+        let MultipartStream { body: read, .. } = move form
+        std.mem.replace(mut body, move read).into_wire().forget()
+        res
+    })
+}
+
+/// The boundary of a `multipart/form-data` request.
+priv struct MultipartBoundary { text: str }
+
+impl FromRequest for MultipartBoundary {
+    fn from_request(mut req: Request) -> MultipartBoundary fails { Rejection } { MultipartBoundary { text: require_boundary(req)? } }
+}

@@ -1,0 +1,240 @@
+/// WebSockets that hold no worker between messages, for many connections that are mostly idle.
+///
+/// [[websocket]] runs one call for as long as the connection lasts, which is simple and takes a
+/// thread for each. [[websocket_events]] takes three functions instead and calls them when
+/// something happens; in between a connection costs a few kilobytes.
+namespace bxum.ws
+
+/// How a [[websocket_events]] route takes connections.
+pub struct EventOptions {
+    pub socket: WebSocketOptions = WebSocketOptions {},
+    /// A client that was silent for this long is pinged; one that stays silent for as long again
+    /// is gone.
+    pub ping_after: std.time.Duration = std.time.Duration { ns: 30_000_000_000 },
+    /// How many messages of [[Sender]]s may wait while the client is slow.
+    pub backlog: u64 = 64,
+}
+
+/// The connection, in the functions of a [[websocket_events]] route. What they send goes out after
+/// they return, so sending never waits and never fails.
+pub linear struct EventSocket {
+    priv turn: bxum.Turn,
+    priv protocol: Option<str>,
+    priv backlog: u64,
+}
+
+/// The subprotocol chosen in the handshake.
+pub fn EventSocket.protocol(ws: EventSocket) -> Option<view str> { match ws.protocol { .Some(p) => .Some(p), .None => .None } }
+
+/// Sends a text message. Does nothing after [[EventSocket.close]].
+pub fn EventSocket.send_text(mut ws: EventSocket, text: str) {
+    if !ws.turn.is_over { write_frame(mut ws.turn.out, true, .Text, text, .None) }
+}
+
+/// Sends a binary message. Does nothing after [[EventSocket.close]].
+pub fn EventSocket.send_binary(mut ws: EventSocket, bytes: [u8]) {
+    if !ws.turn.is_over { write_frame(mut ws.turn.out, true, .Binary, bytes, .None) }
+}
+
+/// Ends the connection with a close frame. A reason of more than 123 bytes is left out.
+pub fn EventSocket.close(mut ws: EventSocket, frame: CloseFrame) {
+    if ws.turn.is_over { return }
+    write_close(mut ws.turn.out, .Some(frame.clone()))
+    ws.turn.is_over = true
+}
+
+/// Lets other tasks send on this connection, such as the ones that serve the others in a room.
+pub fn EventSocket.sender(mut ws: EventSocket) -> Sender { Sender { inner: ws.turn.sender(ws.backlog) } }
+
+/// Sends on a [[websocket_events]] connection from any task. It may be kept for longer than the
+/// connection lasts. Sending never waits.
+///
+/// Sending while a `Mutex` is locked, as to everyone in a room, is fine; only under
+/// `BLOOD_RT_LOCKDEP`, Blood's lock checker, does the wake-up it does trap there.
+pub linear struct Sender { priv inner: bxum.TurnSender }
+
+pub fn Sender.send_text(s: Sender, text: str) -> bxum.Sent {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 10)
+    write_frame(mut out, true, .Text, text, .None)
+    s.inner.send(out.into_vec(), false)
+}
+
+pub fn Sender.send_binary(s: Sender, bytes: [u8]) -> bxum.Sent {
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 10)
+    write_frame(mut out, true, .Binary, bytes, .None)
+    s.inner.send(out.into_vec(), false)
+}
+
+/// Ends the connection with a close frame, once what waits was sent. A reason of more than 123
+/// bytes is left out.
+pub fn Sender.close(s: Sender, frame: CloseFrame) -> bxum.Sent {
+    let out = std.bytes.Bytes.new()
+    write_close(mut out, .Some(frame.clone()))
+    s.inner.send(out.into_vec(), true)
+}
+
+pub fn Sender.share(s: Sender) -> Sender { Sender { inner: s.inner.share() } }
+
+pub fn Sender.release(move s: Sender) {
+    let Sender { inner } = move s
+    inner.release()
+}
+
+priv fn write_close(mut out: std.bytes.Bytes, frame: Option<CloseFrame>) {
+    let payload = std.bytes.Bytes.new()
+    if frame is .Some(f) {
+        payload.push_u16_be(f.code)
+        if f.reason.len() <= 123 { payload.push_str(f.reason) }
+    }
+    write_frame(mut out, true, .Close, payload.view_of(), .None)
+}
+
+/// What the socket itself keeps between turns, before the app's state.
+@derive(bind.Pack)
+priv struct EventKept { protocol: Option<str> = .None, partial: Option<u8> = .None, is_pinged: bool = false }
+
+/// How many messages, and bytes of answers, one turn takes on. The rest waits until those are sent.
+priv const TURN_MESSAGES: u64 = 256
+priv const TURN_BYTES: u64 = 65_536
+
+/// Answers WebSocket handshakes on `path` as [[websocket]] does, and then calls
+///
+/// - `on_open` with the extractor `A`; it returns what the app wants to know about the connection,
+/// - `on_message` with that for each text and binary message,
+/// - `on_close` with that once, when the connection is over for whatever reason: either side
+///   closed it, it broke, the client went silent, or the server stops.
+///
+/// Pings, pongs and close frames are dealt with. The state is kept packed, so its type derives
+/// `bind.Pack`; an app with nothing to remember returns `true`. A [[Sender]] goes to a place the app
+/// shares, under a number that the state remembers:
+///
+///     @derive(bind.Pack)
+///     struct Seat { id: u64 }
+///
+///     bxum.ws.websocket_events(
+///         mut r, "/chat", bxum.ws.EventOptions {},
+///         { (_u: (), mut ws: bxum.ws.EventSocket) -> Seat => Seat { id: enter(room, ws.sender()) } },
+///         { (mut seat: Seat, move m: bxum.ws.Message, mut _ws: bxum.ws.EventSocket) -> () => say(room, seat.id, m) },
+///         { (seat: Seat) -> () => leave(room, seat.id) },
+///     )
+///
+/// The functions of one connection never run at the same time. They take a worker while they run,
+/// like any handler. When a server gives up on its drain (see `bxum.server.ServeConfig`),
+/// `on_close` may not come.
+pub fn websocket_events<A: bxum.FromRequest, S: bind.Pack>(
+    mut r: bxum.Router,
+    path: str,
+    options: EventOptions,
+    on_open: (A, mut EventSocket) -> S,
+    on_message: (mut S, move Message, mut EventSocket) -> (),
+    on_close: S -> (),
+) {
+    bxum.Router.turns<(WebSocketUpgrade, A)>(
+        mut r,
+        bxum.MethodFilter.ANY,
+        path,
+        { pair => pair.0.response(pair.0.select_protocol(options.socket.protocols)) },
+        { mut turn, mut wire, given =>
+            let ws = EventSocket { turn: std.mem.replace(mut turn, bxum.Turn.new(.None)), protocol: .None, backlog: options.backlog }
+            match given {
+                .Some(pair) => {
+                    ws.protocol = pair.0.select_protocol(options.socket.protocols)
+                    ws.turn.quiet_after = .Some(std.num.max(options.ping_after.ns, 1).to_u64())
+                    let state = on_open(pair.1, mut ws)
+                    settle(mut ws, EventKept { protocol: ws.protocol.clone() }, state, on_close)
+                },
+                .None => match move (load_events<S>(ws.turn.state)) {
+                    .Some((kept, state)) => {
+                        ws.protocol = kept.protocol.clone()
+                        match ws.turn.cause {
+                            .Open | .Bytes | .Mail => {
+                                ws.turn.take_mail(TURN_BYTES)
+                                read_events(mut ws, mut wire, mut kept, mut state, options.socket, on_message)
+                            },
+                            .Quiet => if kept.is_pinged { ws.turn.is_over = true } else {
+                                write_frame(mut ws.turn.out, true, .Ping, [], .None)
+                                kept.is_pinged = true
+                            },
+                            .Stopping => ws.close(CloseFrame { code: CloseFrame.AWAY }),
+                            .Lost => { ws.turn.is_over = true },
+                        }
+                        settle(mut ws, kept, state, on_close)
+                    },
+                    // Not a state this function packed.
+                    .None => ws.close(CloseFrame { code: CloseFrame.ERROR }),
+                },
+            }
+            let EventSocket { turn: used, .. } = move ws
+            std.mem.replace(mut turn, move used).release()
+        },
+    )
+}
+
+/// Keeps the state for the next turn, or tells the app that there is none.
+priv fn settle<S: bind.Pack>(mut ws: EventSocket, kept: EventKept, state: S, on_close: S -> ()) {
+    if ws.turn.is_over { return on_close(state) }
+    let packed: Vec<u8> = []
+    bind.Pack.pack(kept, mut packed.items)
+    bind.Pack.pack(state, mut packed.items)
+    ws.turn.state = packed
+}
+
+priv fn load_events<S: bind.Pack>(packed: [u8]) -> Option<(EventKept, S)> {
+    let r = bind.reader(packed) ?? return .None
+    let .Ok(kept) = try bind.Pack.unpack<EventKept>(packed, mut r) else { return .None }
+    let .Ok(state) = try bind.Pack.unpack<S>(packed, mut r) else { return .None }
+    .Some((kept, state))
+}
+
+/// Takes the messages that are in the inbox.
+priv fn read_events<S>(
+    mut ws: EventSocket,
+    mut wire: bxum.Wire,
+    mut kept: EventKept,
+    mut state: S,
+    options: WebSocketOptions,
+    on_message: (mut S, move Message, mut EventSocket) -> (),
+) {
+    if ws.turn.cause is .Bytes { kept.is_pinged = false }
+    let reader = FrameReader {
+        role: .Server,
+        max_frame_size: options.max_frame_size,
+        max_message_size: options.max_message_size,
+        accept_unmasked_frames: options.accept_unmasked_frames,
+        partial: std.mem.replace(mut ws.turn.partial, std.bytes.Bytes.new()),
+        partial_opcode: match kept.partial { .Some(1) => .Some(.Text), .Some(_) => .Some(.Binary), .None => .None },
+    }
+    let count: u64 = 0
+    while !ws.turn.is_over {
+        if count == TURN_MESSAGES || ws.turn.out.len() >= TURN_BYTES {
+            ws.turn.wants_more = true
+            break
+        }
+        count += 1
+        let d = match try reader.read(wire.inbox()) {
+            .Ok(d) => d,
+            .Err(e) => {
+                ws.close(CloseFrame { code: e.close_code() })
+                break
+            },
+        }
+        if d.used == 0 { break }
+        wire.consume(d.used)
+        match move d.message {
+            .Some(.Ping { bytes }) => write_frame(mut ws.turn.out, true, .Pong, bytes, .None),
+            .Some(.Close { frame }) => {
+                match frame {
+                    .Some(f) if !CloseFrame.is_allowed(f.code) => ws.close(CloseFrame { code: CloseFrame.PROTOCOL, reason: "Protocol violation" }),
+                    _ => {
+                        write_close(mut ws.turn.out, frame)
+                        ws.turn.is_over = true
+                    },
+                }
+            },
+            .Some(.Pong { .. }) | .None => {},
+            .Some(m) => on_message(mut state, move m, mut ws),
+        }
+    }
+    kept.partial = match reader.partial_opcode { .Some(op) => .Some(op.as_u8()), .None => .None }
+    ws.turn.partial = std.mem.replace(mut reader.partial, std.bytes.Bytes.new())
+}

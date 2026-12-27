@@ -118,9 +118,9 @@ pub fn Router.receive<A: FromRequest, R: IntoResponse>(
     path: str,
     handler: (A, mut BodyStream) -> R,
 ) {
-    r.names_receiver = true
+    r.names = .Receives
     let is_wanted = reaches_route(mut r, methods, path)
-    r.names_receiver = false
+    r.names = .Plain
     if !is_wanted || r.is_streaming { return }
     let ready = std.mem.replace(mut r.req.body, .Taken)
     // Without a server, as in tests, the body is already here.

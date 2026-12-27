@@ -9,6 +9,14 @@ fn app(mut r: bxum.Router) {
     r.post("/orders", { (order: bxum.Json<Order>) -> bxum.Json<Order> =>
         bxum.Json { value: Order { id: order.value.id + 1, item: order.value.item.clone(), count: order.value.count } }
     })
+    bxum.ws.websocket_events(
+        mut r,
+        "/ws",
+        bxum.ws.EventOptions {},
+        { (_u: (), mut _ws: bxum.ws.EventSocket) -> bool => true },
+        { (mut _s: bool, move m: bxum.ws.Message, mut ws: bxum.ws.EventSocket) -> () => if m is .Text { text } { ws.send_text(text) } },
+        { (_s: bool) -> () => () },
+    )
     for i in 0..1_000 { r.get("/routes/$i/{id}", { (id: bxum.Path<u64>) -> str => "${id.value}" }) }
 }
 

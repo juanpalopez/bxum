@@ -13,7 +13,8 @@ pub fn oneshot(move req: Request, app: (mut Router) -> ()) -> Response from {} n
     oneshot_with(move req, [], app)?
 }
 
-/// Like [[oneshot]], for a streaming handler that reads: `inbox` is what the peer sends it.
+/// Like [[oneshot]], for a streaming handler that reads: `inbox` is what the peer sends it. A
+/// [[Router.turns]] handler takes turns until the inbox is used up, then loses the connection.
 pub fn oneshot_with(move req: Request, inbox: [u8], app: (mut Router) -> ()) -> Response from {} needs { std.sys.Net } fails { RouteError } {
     let table = RouteTable.build(app)?
     let m = table.find(req.method, req.uri.path)
@@ -21,11 +22,39 @@ pub fn oneshot_with(move req: Request, inbox: [u8], app: (mut Router) -> ()) -> 
     if size > m.body_limit { req.body = .TooLarge { limit: m.body_limit } }
     let res = m.answer(mut req, app)
     if res.headers.is_refused() { return Response.new(.InternalServerError) }
-    if res.body is .Stream {
+    if res.body is .Stream && m.kind is .Turns {
+        res.body = .Bytes { bytes: run_turns(m, mut req, inbox, app) }
+    } else if res.body is .Stream {
         let w = m.stream(mut req, Wire.of_bytes(inbox), app)
         res.body = .Bytes { bytes: w.sent().to_vec() }
         w.close()
     }
     if req.method is .Head { res.body = .Empty }
     res
+}
+
+/// Everything the turns of a connection send.
+priv fn run_turns(m: RouteMatch, mut req: Request, inbox: [u8], app: (mut Router) -> ()) -> Vec<u8> {
+    let turn = Turn.new(.None)
+    let wire = Wire.of_bytes(inbox)
+    m.take_turn(mut req, mut turn, mut wire, app)
+    // As a server does: only the first turn knows the request.
+    let m = m.target()
+    turn.cause = .Bytes
+    let left = std.u64.MAX
+    while !turn.is_over && (wire.inbox().len() < left || turn.wants_more || turn.has_mail()) {
+        left = wire.inbox().len()
+        turn.wants_more = false
+        m.take_turn(mut req, mut turn, mut wire, app)
+    }
+    if !turn.is_over {
+        turn.cause = .Lost
+        let sent = turn.out.len()
+        m.take_turn(mut req, mut turn, mut wire, app)
+        turn.out.truncate(sent)
+    }
+    let out = std.mem.take(mut turn.out).into_vec()
+    turn.release()
+    wire.forget()
+    out
 }
