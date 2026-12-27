@@ -1,0 +1,79 @@
+/// A server that talks by itself while it listens, and clients for it.
+/// axum's example: websockets
+///
+///     blood run websockets.main
+///     blood run websockets.main -- clients
+///
+/// Or open http://localhost:3000 and look at the browser's console. This one keeps a worker for each
+/// connection; for many of them see `chat`, whose connections hold none while they are quiet.
+namespace websockets
+
+const PAGE: str = """
+<!doctype html>
+<p>Open the console to see what happens.</p>
+<script>
+  const socket = new WebSocket("ws://localhost:3000/ws");
+  socket.onopen = () => socket.send("Hello Server!");
+  socket.onmessage = (event) => console.log("Message from server ", event.data);
+  setTimeout(() => socket.send(new Blob(["{}"])), 1000);
+  setTimeout(() => socket.close(3000, "Crash and Burn!"), 3000);
+</script>
+"""
+
+/// What the server knows of a client from its request.
+@derive(bxum.FromRequest)
+struct Caller { info: bxum.ConnectInfo, agent: Option<bxum.extra.TypedHeader<bxum.extra.UserAgent>> }
+
+fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$text\n") }
+
+/// Prints a message, and answers whether more may come.
+fn show(who: str, message: bxum.ws.Message) -> bool needs { std.sys.Stdio } {
+    match message {
+        .Text { text } => say(">>> $who sent text: $text"),
+        .Binary { bytes } => say(">>> $who sent ${bytes.len()} bytes"),
+        .Ping { bytes } => say(">>> $who sent a ping of ${bytes.len()} bytes, which was answered"),
+        .Pong { bytes } => say(">>> $who sent a pong of ${bytes.len()} bytes"),
+        .Close { frame: .Some(f) } => say(">>> $who closed with ${f.code}: ${f.reason}"),
+        .Close { frame: .None } => say(">>> $who closed without saying why"),
+    }
+    !(message is .Close { .. })
+}
+
+/// Sends a message each `pause`, and shows what comes meanwhile.
+fn converse(who: str, mut ws: bxum.ws.WebSocket, pause: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { bxum.ws.WebSocketError } {
+    ws.send(.Ping { bytes: b"123".to_vec() })?
+    let count: u64 = 0
+    while count < 20 {
+        match ws.recv_timeout(pause.ns.to_u64())? {
+            .Message { message } => if !show(who, message) { return },
+            .Closed => return,
+            .Timeout => {
+                ws.send(bxum.ws.Message.text("Server message $count .."))?
+                count += 1
+            },
+        }
+    }
+    ws.close(.Some(bxum.ws.CloseFrame { code: bxum.ws.CloseFrame.NORMAL, reason: "Goodbye" }))?
+    // Until the client has said goodbye as well.
+    while ws.recv()? is .Some(message) { let _ = show(who, message) }
+}
+
+pub fn app(mut r: bxum.Router, pause: std.time.Duration) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    r.get0("/", { => bxum.Html { text: PAGE } })
+    bxum.ws.websocket(mut r, "/ws", bxum.ws.WebSocketOptions {}, { (caller: Caller, mut ws: bxum.ws.WebSocket) -> () =>
+        let who = "${caller.info.addr}"
+        let agent: str = match caller.agent { .Some(a) => a.value.text.clone(), .None => "an unknown program" }
+        say("$who connected with $agent")
+        match try converse(who, mut ws, pause) {
+            .Ok(_) => say("$who is done"),
+            .Err(e) => say("$who is gone: $e"),
+        }
+    })
+}
+
+pub fn main() fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bxum.peers.Libc } {
+        if std.sys.Env.arg(0) == .Some("clients") { return clients() }
+        bxum.server.serve(3000, { mut r => app(mut r, std.time.millis(300)) })?
+    }
+}

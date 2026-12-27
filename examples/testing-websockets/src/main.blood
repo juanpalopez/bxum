@@ -1,0 +1,19 @@
+/// WebSockets, tested with a server and without: see `main_tests.blood`.
+/// axum's example: testing-websockets
+///
+///     blood test examples/testing-websockets
+namespace testing_websockets
+
+fn echo(mut ws: bxum.ws.WebSocket) needs { std.sys.Net } {
+    while (ws.recv() ?? .None) is .Some(message) {
+        if message is .Text { text } && (try ws.send(bxum.ws.Message.text("You said: $text"))) is .Err(_) { break }
+    }
+}
+
+pub fn app(mut r: bxum.Router) needs { std.sys.Net } {
+    bxum.ws.websocket(mut r, "/echo", bxum.ws.WebSocketOptions {}, { (_u: (), mut ws: bxum.ws.WebSocket) -> () => echo(mut ws) })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

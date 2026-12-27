@@ -1,0 +1,71 @@
+namespace testing
+
+/// Calls the app with one request: no server, no socket.
+priv fn call(move req: bxum.Request) -> bxum.Response needs { std.sys.Net, std.sys.Clock, std.Log } fails { bxum.RouteError } {
+    bxum.oneshot(move req, { mut r => app(mut r) })?
+}
+
+test "hello world" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null } {
+        let res = call(bxum.Request.new(.Get, "/"))?
+        assert res.status == .Ok
+        assert res.text() == "Hello, World!"
+    }
+}
+
+test "json" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null } {
+        let req = bxum.Request.new(.Post, "/json").with_header("content-type", "application/json").with_body("[1,2,3,4]")
+        let res = call(move req)?
+        assert res.status == .Ok
+        assert res.text() == r#"{"data":[1,2,3,4]}"#
+    }
+}
+
+test "not found" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null } {
+        let res = call(bxum.Request.new(.Get, "/does-not-exist"))?
+        assert res.status == .NotFound && res.bytes().is_empty()
+    }
+}
+
+/// What the server would fill in, a test can.
+test "with a made-up client address" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.Log.Null } {
+        let req = bxum.Request.new(.Get, "/requires-connect-info")
+        assert call(req.clone())?.status == .InternalServerError
+        req.peer = .Some(std.sys.SocketAddr.localhost(1337))
+        assert call(move req)?.text() == "Hi 127.0.0.1:1337"
+    }
+}
+
+priv fn ask(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET /requires-connect-info HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut answer, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(answer.view_of())
+}
+
+/// The real thing, on a port that is free. The server runs until the client has what it wants.
+test "with a server" {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, std.os.Libc, bxum.peers.Libc } {
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(0))?
+        let port = listener.port() ?? 0
+        scope {
+            let client = fork {
+                let answer = try ask(port)
+                stop.now()
+                answer
+            }
+            let served = try bxum.server.serve_until(move listener, bxum.server.ServeConfig { stops_on_signals: false }, stop, { mut r => app(mut r) })
+            let answer = client.join_ok()
+            served?
+            let answer = answer?
+            assert answer.starts_with("HTTP/1.1 200 OK\r\n") && answer.contains("Hi 127.0.0.1:")
+        }
+    }
+}

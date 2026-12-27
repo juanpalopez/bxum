@@ -1,0 +1,17 @@
+namespace tls_server
+
+priv fn redirect(host: str, target: str) -> str needs { std.sys.Net } {
+    let req = bxum.Request.new(.Get, target).with_header("host", host)
+    let .Ok(res) = try bxum.oneshot(move req, { mut r => redirect_app(mut r) }) else { return "no route" }
+    if res.status != .PermanentRedirect { return "${res.status.as_u16()}" }
+    (res.headers.get("location") ?? "").to_owned()
+}
+
+test "redirects keep the host and the path" {
+    provide { std.sys.Net.Live } {
+        assert redirect("localhost:7878", "/a/b?c=1") == "https://localhost:3000/a/b?c=1"
+        assert redirect("example.com", "/") == "https://example.com:3000/"
+        assert redirect("[::1]:7878", "/") == "https://[::1]:3000/"
+        assert redirect("[::1]", "/") == "https://[::1]:3000/"
+    }
+}

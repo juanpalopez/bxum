@@ -18,6 +18,16 @@ jobs:
     name: test ${{ matrix.arch }}
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: password
+        ports: ["127.0.0.1:55432:5432"]
+        options: --health-cmd "pg_isready -h 127.0.0.1" --health-interval 2s --health-retries 30
+      redis:
+        image: redis:8-alpine
+        ports: ["127.0.0.1:56379:6379"]
     strategy:
       fail-fast: false
       matrix:
@@ -46,6 +56,15 @@ jobs:
       - run: blood lint
       - run: blood test
       - name: Build the examples
-        run: for app in hello_world todos chat processes; do blood build $app.main --release -o "$RUNNER_TEMP/$app"; done
+        run: |
+          mkdir "$RUNNER_TEMP/examples"
+          for app in $(ls examples | grep -v README | tr - _); do
+            blood build "$app.main" --dev -o "$RUNNER_TEMP/examples/$app"
+          done
+          blood build processes.main --release -o "$RUNNER_TEMP/processes"
       - run: ./tests/processes.sh "$RUNNER_TEMP/processes"
+      - run: ./tests/examples.sh "$RUNNER_TEMP/examples"
+        env:
+          DATABASE_URL: postgres://postgres:password@127.0.0.1:55432/postgres?sslmode=disable
+          REDIS_URL: redis://127.0.0.1:56379
       - run: ./tests/outside.sh

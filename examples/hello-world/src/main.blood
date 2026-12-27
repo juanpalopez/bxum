@@ -1,3 +1,7 @@
+/// The smallest app.
+/// axum's example: hello-world
+///
+///     curl localhost:3000
 namespace hello_world
 
 fn app(mut r: bxum.Router) {

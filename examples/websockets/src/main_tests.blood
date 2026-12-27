@@ -1,0 +1,21 @@
+namespace websockets
+
+test "server and client talk until the server closes" {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bxum.peers.Libc } {
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(0))?
+        let port = listener.port() ?? 0
+        scope {
+            let one = fork {
+                let count = try client(1, port)
+                stop.now()
+                count
+            }
+            let served = try bxum.server.serve_until(move listener, bxum.server.ServeConfig { stops_on_signals: false }, stop, { mut r => app(mut r, std.time.millis(1)) })
+            let count = one.join_ok()
+            served?
+            assert count? == 20
+        }
+    }
+}

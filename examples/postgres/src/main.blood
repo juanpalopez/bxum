@@ -1,7 +1,158 @@
+/// Users in PostgreSQL, over a pool of connections.
+/// axum's examples: sqlx-postgres, tokio-postgres, diesel-postgres, diesel-async-postgres
+///
+///     docker run -d -p 5432:5432 -e POSTGRES_PASSWORD=password postgres:18-alpine
+///     blood run postgres.main
+///
+///     curl localhost:3000/users -H 'content-type: application/json' -d '{"name":"ann","hair_color":"red"}'
+///     curl localhost:3000/users
+///     curl localhost:3000/version
+///
+/// `DATABASE_URL` says where the database is.
 namespace postgres
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+const DEFAULT_URL: str = "postgres://postgres:password@localhost/postgres?sslmode=disable"
 
-pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+/// How many connections there are at most. More requests than that wait for one.
+const MAX_CONNECTIONS: u64 = 16
+
+const CREATE_TABLE: str = """
+CREATE TABLE IF NOT EXISTS users (
+    id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name text NOT NULL,
+    hair_color text
+)
+"""
+
+pub struct Db { config: pg.Config, idle: std.sync.Mutex<pool.Pool<pg.Conn>>, permits: std.sync.Semaphore }
+
+/// What a request to the database takes.
+pub bundle DbAccess = { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+
+pub fn Db.new(url: str) -> Db fails { pg.Error, pool.Error } {
+    let config = pg.Config.from_url(url)?
+    let idle = pool.Pool.new<pg.Conn>(pool.Config { max_size: MAX_CONNECTIONS })?
+    Db { config, idle: std.sync.Mutex.new(move idle), permits: std.sync.Semaphore.new(MAX_CONNECTIONS) }
+}
+
+pub fn Db.close(move db: Db) needs { std.sys.Net, std.sys.Poll } {
+    let Db { idle, .. } = move db
+    let left = std.sync.Mutex.into_inner(move idle).into_idle()
+    Vec.drain_with(move left) { move c => c.close() }
+}
+
+/// Runs `work` on a connection. One that broke, or was left within a transaction, is not used again.
+fn Db.run<T>(db: Db, work: (mut pg.Conn) -> Result<T, pg.Error>) -> T needs { DbAccess } fails { pg.Error } {
+    db.permits.acquire(1)
+    defer db.permits.release(1)
+    let (conn, ticket) = db.take()?
+    let result = work(mut conn)
+    let is_good = conn.check_idle()
+    let now = std.sys.Clock.now()
+    let left = db.idle.with { mut p => p.release_if_healthy(move ticket, move conn, is_good, now) }
+    if move left is .Some(c) { c.close() }
+    result?
+}
+
+/// An idle connection that still works, or a new one.
+fn Db.take(db: Db) -> (pg.Conn, pool.LeaseTicket) needs { DbAccess } fails { pg.Error } {
+    loop {
+        let now = std.sys.Clock.now()
+        let given = db.idle.with { mut p => try p.acquire(now) }
+        match move given {
+            .Ok(.Reused { value, ticket }) => {
+                let conn = value
+                if conn.check_idle() { return (move conn, move ticket) }
+                conn.close()
+                db.idle.with { mut p => p.discard(move ticket) }
+                continue
+            },
+            .Ok(.Create { ticket }) => match try pg.connect(db.config) {
+                .Ok(conn) => return (move conn, move ticket),
+                .Err(e) => {
+                    db.idle.with { mut p => p.discard(move ticket) }
+                    fail e
+                },
+            },
+            .Err(_) => fail .Closed,
+        }
+    }
+}
+
+@derive(std.Json)
+struct NewUser { name: str, hair_color: Option<str> = .None }
+
+@derive(std.Json)
+struct User { id: i64, name: str, hair_color: Option<str> }
+
+/// The column at `at` as text; `.None` for NULL.
+fn text_at(row: Vec<Option<Vec<u8>>>, at: u64) -> Option<str> {
+    match row[at] { .Some(bytes) => .Some(std.text.from_utf8_lossy(bytes)), .None => .None }
+}
+
+fn read_user(row: Vec<Option<Vec<u8>>>) -> User fails { pg.Error } {
+    User { id: pg.decode_i64(text_at(row, 0) ?? "")?, name: text_at(row, 1) ?? "", hair_color: text_at(row, 2) }
+}
+
+/// Makes the table. A real app has migrations.
+pub fn create_table(db: Db) needs { DbAccess } fails { pg.Error } {
+    let _ = db.run { mut c => try c.simple_query(CREATE_TABLE) }?
+}
+
+fn add_user(db: Db, new: NewUser) -> User needs { DbAccess } fails { pg.Error } {
+    // The values travel apart from the statement: nothing in them is taken for SQL.
+    let hair = match new.hair_color { .Some(h) => pg.Param.text(h), .None => pg.Param.null() }
+    let params = [pg.Param.text(new.name), hair]
+    let done = db.run { mut c => try c.query("INSERT INTO users (name, hair_color) VALUES ($1, $2) RETURNING id, name, hair_color", params, 1, .Auto) }?
+    read_user(done.rows[0])?
+}
+
+fn list_users(db: Db) -> Vec<User> needs { DbAccess } fails { pg.Error } {
+    let found = db.run { mut c => try c.query("SELECT id, name, hair_color FROM users ORDER BY id LIMIT 100", [], 2, .Auto) }?
+    let users: Vec<User> = []
+    for row in found.rows { users.push(read_user(row)?) }
+    users
+}
+
+fn version(db: Db) -> str needs { DbAccess } fails { pg.Error } {
+    let found = db.run { mut c => try c.query("SELECT version()", [], 3, .Auto) }?
+    text_at(found.rows[0], 0) ?? ""
+}
+
+/// An error of the database, which the log tells more about than the client is told.
+struct DbError {}
+
+impl bxum.IntoResponse for DbError {
+    fn into_response(move _x: DbError) -> bxum.Response {
+        bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, "the database failed"))
+    }
+}
+
+fn answer<T>(move result: Result<T, pg.Error>) -> Result<T, DbError> needs { std.sys.Stdio } {
+    match move result {
+        .Ok(value) => .Ok(value),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("database: $e")
+            .Err(DbError {})
+        },
+    }
+}
+
+fn json<T: std.Json>(move result: Result<T, DbError>) -> Result<bxum.Json<T>, DbError> {
+    match move result { .Ok(value) => .Ok(bxum.Json { value }), .Err(e) => .Err(e) }
+}
+
+pub fn app(mut r: bxum.Router, db: Db) needs { DbAccess, std.sys.Stdio } {
+    r.get0("/users", { => json(answer(try list_users(db))) })
+    r.post("/users", { (new: bxum.Json<NewUser>) -> Result<bxum.Json<User>, DbError> => json(answer(try add_user(db, new.value))) })
+    r.get0("/version", { => answer(try version(db)) })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, pg.Error, pool.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let db = Db.new(std.sys.Env.var("DATABASE_URL") ?? DEFAULT_URL)?
+        defer db.close()
+        create_table(db)?
+        bxum.server.serve(3000, { mut r => app(mut r, db) })?
+    }
 }

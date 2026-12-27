@@ -1,0 +1,13 @@
+Package {
+    name: "websockets"
+    src: "src"
+    entry: "websockets.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "bxum.ws", caps: [.Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bxum.extra", caps: [.Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bxum.peers", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

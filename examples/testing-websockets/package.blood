@@ -1,0 +1,10 @@
+Package {
+    name: "testing-websockets"
+    src: "src"
+    entry: "testing_websockets.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "bxum.ws", caps: [.Fs, .Net, .Random, .Scheduler] }
+    ]
+}

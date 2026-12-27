@@ -1,7 +1,89 @@
+/// Serves HTTPS, and sends those who come by HTTP there.
+/// axum's examples: tls-rustls, tls-graceful-shutdown, low-level-rustls, low-level-openssl,
+/// low-level-native-tls
+///
+/// Blood's TLS is an early version that nobody has audited. In production let a proxy such as Caddy
+/// do this in front of bxum.
+///
+/// It needs a certificate and its key:
+///
+///     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 365 \
+///         -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+///         -addext basicConstraints=critical,CA:FALSE -keyout key.pem -out cert.pem
+///     blood run tls_server.main
+///
+///     curl --cacert cert.pem https://localhost:3000
+///     curl -i http://localhost:7878/some/page
+///
+/// `CERT` and `KEY` name other files. The app is served on a Unix socket that only this user can
+/// reach; [[serve_tls]] in `tls.blood` takes the TLS off in front of it.
 namespace tls_server
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+const HTTPS_PORT: u16 = 3000
+const HTTP_PORT: u16 = 7878
 
-pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+pub fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!\n" }) }
+
+/// Sends every request to the same address by HTTPS.
+pub fn redirect_app(mut r: bxum.Router) {
+    r.fallback({ (asked: (bxum.Host, bxum.Uri)) -> bxum.Redirect =>
+        let h = asked.0.value
+        // Without the port, which follows the last colon; an IPv6 address has more in its brackets.
+        let end = match try std.text.rfind(h, ":") { .Ok(at) if !h.ends_with("]") => at, _ => h.len() }
+        bxum.Redirect.permanent("https://${h[0..end]}:$HTTPS_PORT${asked.1.text()}")
+    })
+}
+
+fn serve_app(path: str, stop: bxum.server.Stop) needs { bxum.server.Serving, std.sys.Unix } fails { bxum.server.ServeError } {
+    let config = bxum.server.ServeConfig { stops_on_signals: false, drain_timeout: std.time.seconds(10) }
+    bxum.server.serve_until(bxum.server.listen_unix(path)?, config, stop, { mut r => app(mut r) })?
+}
+
+fn serve_redirects(stop: bxum.server.Stop) needs { bxum.server.Serving } fails { bxum.server.ServeError } {
+    let config = bxum.server.ServeConfig { stops_on_signals: false }
+    bxum.server.serve_until(bxum.server.listen(std.sys.SocketAddr.localhost(HTTP_PORT))?, config, stop, { mut r => redirect_app(mut r) })?
+}
+
+fn read_identity(cert: str, key: str) -> tls.TlsServer needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
+    let chain = std.sys.Fs.read(cert)?
+    let identity = tls.ServerIdentity.from_pem(chain, std.sys.Fs.read(key)?, [])?
+    // The one certificate for whatever name is asked for.
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0), alpn: ["http/1.1"] })?
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError, tls.ServerConfigError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let server = read_identity(std.sys.Env.var("CERT") ?? "cert.pem", std.sys.Env.var("KEY") ?? "key.pem")?
+        defer server.close()
+        let dir = "${std.sys.temp_dir()}/bxum-tls-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let path = "$dir/app.sock"
+        let stop = bxum.server.Stop.new()
+        defer stop.release()
+        // Before any task starts, so that every thread leaves the signals to `serve_tls`.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(HTTPS_PORT), .{ backlog: 1024 })?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            // Each stops all when it ends, for whatever reason.
+            let one = fork {
+                let done = try serve_app(path, stop)
+                stop.now()
+                done
+            }
+            let two = fork {
+                let done = try serve_redirects(stop)
+                stop.now()
+                done
+            }
+            let done = try serve_tls(listener, server, path, signals, stop)
+            stop.now()
+            let (a, b) = (one.join_ok(), two.join_ok())
+            done?
+            a?
+            b?
+        }
+    }
 }

@@ -30,10 +30,13 @@ fn index_page(dir: str, req: bxum.Request) -> bxum.Response needs { std.sys.Fs }
 /// `index.html` for every path without a file, as an app that routes in the browser wants.
 fn single_page_app(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
     r.get0("/foo", { => "Hi from /foo" })
-    r.get2("/assets/{*path}", { (path: bxum.Path<str>, req: bxum.Request) -> bxum.Response =>
-        let res = bxum.layers.dir_response(dir, path.value, req)
-        if res.status is .NotFound { index_page(dir, req) } else { res }
-    })
+    r.nest("/assets") { mut r =>
+        // The path is the one below `/assets` here.
+        r.fallback({ (req: bxum.Request) -> bxum.Response =>
+            let res = bxum.layers.dir_response(dir, req.uri.path, req)
+            if res.status is .NotFound { index_page(dir, req) } else { res }
+        })
+    }
     r.fallback({ (req: bxum.Request) -> bxum.Response => index_page(dir, req) })
 }
 

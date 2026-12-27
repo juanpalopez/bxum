@@ -40,6 +40,7 @@ priv fn served_app(mut r: bxum.Router, gate: std.sync.Latch) needs { std.sys.Net
             let head = bxum.Response.new(bxum.StatusCode.from_u16(status.value)).with_header("content-length", "9").with_header("connection", "x")
             let _ = out.start(move head)
             let _ = out.write("late")
+            if status.value == 206 { out.abort() }
         })
     }
     r.tunnel(
@@ -115,7 +116,37 @@ test "serve: a head sent late" {
                 assert talk(port, ask_text("GET $bad HTTP/1.1"))?.starts_with("HTTP/1.1 500 ")
             }
             assert talk(port, ask_text("GET /late/x HTTP/1.1"))?.starts_with("HTTP/1.1 400 ")
+            // Given up: the chunk that would end the body is missing.
+            assert talk(port, ask_text("GET /late/206 HTTP/1.1"))?.ends_with("||4|late|")
         } }?
+    }
+}
+
+/// Asks the server that tells its port on `ports`.
+priv fn says_hello(ports: std.sync.Channel<u16>) -> bool needs { std.sys.Net } {
+    let .Ok(port) = try ports.recv() else { return false }
+    let .Ok(answer) = try talk(port, ask_text("GET / HTTP/1.1")) else { return false }
+    answer.ends_with("||hello")
+}
+
+test "serve: one stop ends several servers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let stop = Stop.new()
+        defer stop.release()
+        let gate = std.sync.Latch.new(0)
+        let ports = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move ports)
+        let more = std.sync.Channel.new<u16>(1)
+        defer std.sync.Channel.release(move more)
+        scope {
+            let one = fork { try serve_test_app(ports, TEST_CONFIG, stop, gate) }
+            let two = fork { try serve_test_app(more, TEST_CONFIG, stop, gate) }
+            // Both sleep in their polls by the time they have answered.
+            assert says_hello(ports) && says_hello(more)
+            stop.now()
+            assert one.join_ok() is .Ok(_)
+            assert two.join_ok() is .Ok(_)
+        }
     }
 }
 

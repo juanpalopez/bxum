@@ -1,0 +1,177 @@
+/// Takes the TLS off connections, and passes what is in it to a server that speaks plain HTTP.
+namespace tls_server
+
+/// How many connections there are at once, each with a task. As many more wait for one of them.
+const CONNECTIONS: u64 = 128
+
+const HANDSHAKE_MS: u64 = 10_000
+
+/// The server behind is stricter with those who are quiet; this is for those who do not read.
+const IDLE_NS: u64 = 300_000_000_000
+
+/// Accepts connections on `listener` until a signal comes or `stop` is set, and returns when all
+/// that are open are done. Their number is limited, and so is the time each takes for its handshake.
+pub fn serve_tls(listener: std.os.Fd, server: tls.TlsServer, app: str, signals: std.sys.SignalWatcher, stop: bxum.server.Stop)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let waiting = std.sync.Channel.new<tls.io.Handshake>(CONNECTIONS)
+    let ended: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CONNECTIONS { tasks.push_linear(fork { take_connections(waiting, app) }) }
+        ended = try accept_all(listener, server, waiting, signals, stop)
+        // The app says goodbye to its connections, which ends them here.
+        stop.now()
+        waiting.close()
+        Vec.drain_with(move tasks) { move t => t.join_ok() }
+    }
+    std.sync.Channel.close_drain(move waiting) { move hs => hs.close() }
+    ended?
+}
+
+fn accept_all(listener: std.os.Fd, server: tls.TlsServer, waiting: std.sync.Channel<tls.io.Handshake>, signals: std.sys.SignalWatcher, stop: bxum.server.Stop)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
+    while !stop.is_set() && std.sys.Signals.try_recv(signals)? is .None {
+        match try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                let .Ok(random) = try std.sys.Random.bytes(32) else {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let seed: [u8; 32] = [0; 32]
+                for i in 0..32 { seed[i] = random[i] }
+                let hs = tls.io.Handshake.server(server, move fd, seed, std.sys.Clock.now() / 1_000_000, HANDSHAKE_MS)
+                // One too many is turned away.
+                if waiting.try_send(move hs) is .Err(.Full { item: hs } | .Closed { item: hs }) { hs.close() }
+            },
+            // Nobody is there, or the process has too many files open: both pass.
+            .Err(_) => { let _ = wait_for(listener.borrow(), .of(.Readable), .None, std.sync.wait_clock_ns() + 200_000_000) },
+        }
+    }
+}
+
+fn take_connections(waiting: std.sync.Channel<tls.io.Handshake>, app: str) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    while (try waiting.recv()) is .Ok(hs) {
+        let .Some(stream) = shake_hands(move hs) else { continue }
+        match try std.sys.Unix.connect(app) {
+            .Ok(fd) => {
+                let plain = bxum.Wire.of_socket(move fd, std.bytes.Bytes.new())
+                pass_on(move stream, mut plain)
+                plain.close()
+            },
+            .Err(_) => stream.close(),
+        }
+    }
+}
+
+fn shake_hands(move hs: tls.io.Handshake) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sync.wait_clock_ns() + HANDSHAKE_MS * 1_000_000
+    loop {
+        match try hs.drive(std.sys.Clock.now() / 1_000_000) {
+            .Ok(.Open { stream }) => return .Some(stream),
+            .Ok(.Waiting { hs: waiting }) => {
+                hs = waiting
+                let _ = wait_for(hs.borrow_fd(), .of(if hs.wants_write() { .Writable } else { .Readable }), .None, deadline)
+            },
+            .Err(_) => return .None,
+        }
+    }
+}
+
+/// Passes bytes both ways until the app has ended its side, or one of the two is gone.
+fn pass_on(move stream: tls.io.Stream, mut plain: bxum.Wire) needs { std.sys.Net, std.sys.Poll } {
+    if !plain.set_blocking(false) { return stream.close() }
+    let from_client = std.bytes.Bytes.new()
+    let is_client_done = false
+    let is_app_done = false
+    loop {
+        let has_moved = false
+        if from_client.is_empty() && !is_client_done {
+            let (next, flow) = stream.read(mut from_client)
+            stream = next
+            match flow {
+                .Moved { .. } => has_moved = true,
+                .Blocked => {},
+                .Ended => {
+                    is_client_done = true
+                    plain.end_writes()
+                },
+                .Failed { .. } => return stream.close(),
+            }
+        }
+        if !from_client.is_empty() {
+            match plain.try_send2(from_client.view_of(), []) {
+                .Bytes { count } => {
+                    from_client.consume(count)
+                    has_moved = true
+                },
+                .Blocked => {},
+                .Closed => return stream.close(),
+            }
+        }
+        if plain.inbox().is_empty() && !is_app_done {
+            match plain.try_fill(16_384) {
+                .Bytes => has_moved = true,
+                .Blocked => {},
+                .Closed => is_app_done = true,
+            }
+        }
+        if !plain.inbox().is_empty() {
+            let (next, flow) = stream.write(plain.inbox())
+            stream = next
+            match flow {
+                .Moved { n } => {
+                    plain.consume(n)
+                    has_moved = true
+                },
+                .Blocked => {},
+                .Ended | .Failed { .. } => return stream.close(),
+            }
+        }
+        if stream.flush() is .Failed { .. } { return stream.close() }
+        if is_app_done && plain.inbox().is_empty() { return say_goodbye(move stream) }
+        if has_moved { continue }
+
+        let of_client = std.sys.Interest.empty()
+        if from_client.is_empty() && !is_client_done { of_client = of_client.with(.Readable) }
+        if stream.wants_write() { of_client = of_client.with(.Writable) }
+        let of_app = std.sys.Interest.empty()
+        if plain.inbox().is_empty() && !is_app_done { of_app = of_app.with(.Readable) }
+        if !from_client.is_empty() { of_app = of_app.with(.Writable) }
+        let .Some(fd) = plain.socket() else { return stream.close() }
+        let other: Option<(std.os.BorrowedFd, std.sys.Interest)> = if of_app.is_empty() { .None } else { .Some((fd.borrow(), of_app)) }
+        if !wait_for(stream.borrow_fd(), of_client, other, std.sync.wait_clock_ns() + IDLE_NS) { return stream.close() }
+    }
+}
+
+/// Ends the TLS as it should be ended, so that the client knows it got everything.
+fn say_goodbye(move stream: tls.io.Stream) needs { std.sys.Net, std.sys.Poll } {
+    let deadline = std.sync.wait_clock_ns() + 10_000_000_000
+    let state = stream.shutdown_write()
+    loop {
+        match move state {
+            .Pending { closing } => {
+                if !wait_for(closing.borrow(), .of(.Writable), .None, deadline) { return closing.close() }
+                state = closing.finish()
+            },
+            .Done | .Failed { .. } => return,
+        }
+    }
+}
+
+/// Waits until one of the sockets can do what is wanted of it. `false` when `deadline` came first.
+fn wait_for(fd: std.os.BorrowedFd, wanted: std.sys.Interest, other: Option<(std.os.BorrowedFd, std.sys.Interest)>, deadline: u64) -> bool
+    needs { std.sys.Poll } {
+    let s = std.sync.IoSlot.new()
+    let is_ready = try {
+        let sources: Vec<std.sync.WaitSource> = []
+        if !wanted.is_empty() { sources.push(s.io(fd, wanted)?) }
+        if other is .Some((fd, wanted)) { sources.push(s.io(fd, wanted)?) }
+        std.sync.wait_any(mut s, sources, .Some(deadline))? is .Some
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled {} => false,
+    }
+    let _ = try std.sync.IoSlot.close(move s)
+    is_ready
+}

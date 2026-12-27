@@ -1,0 +1,11 @@
+namespace redis_store
+
+test "a Redis that is not there is a 500" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = Store.new("redis://127.0.0.1:1")?
+        defer s.close()
+        for _ in 0..MAX_CONNECTIONS + 1 {
+            assert bxum.oneshot(bxum.Request.new(.Get, "/a"), { mut r => app(mut r, s) })?.status == .InternalServerError
+        }
+    }
+}

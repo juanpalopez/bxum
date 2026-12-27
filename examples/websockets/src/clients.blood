@@ -1,0 +1,32 @@
+/// The other end: several clients at once.
+namespace websockets
+
+const CLIENTS: u64 = 2
+
+/// Answers each message of the server, until that closes.
+fn client(who: u64, port: u16) -> u64 needs { std.sys.Net, std.sys.Random, std.sys.Stdio } fails { bxum.ws.WebSocketError } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { fail .Io }
+    let ws = bxum.ws.WebSocketClient.handshake(move fd, "localhost", "/ws", [])?
+    defer ws.disconnect()
+    ws.send(.Ping { bytes: b"Hello, Server!".to_vec() })?
+    let count: u64 = 0
+    while ws.recv()? is .Some(message) {
+        if !show("the server, to client $who,", message) { break }
+        if message is .Text { .. } {
+            ws.send(bxum.ws.Message.text("Message number $count .."))?
+            count += 1
+        }
+    }
+    count
+}
+
+fn clients() needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let timer = std.time.Timer.start()
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<Result<u64, bxum.ws.WebSocketError>, std.tasks.NoError>>()
+        for who in 0..CLIENTS { running.push_linear(fork { try client(who, 3000) }) }
+        Vec.drain_with(move running) { move t => if t.join_ok() is .Err(e) { say("a client failed: $e") } }
+    }
+    // As long with many clients as with one.
+    say("$CLIENTS clients took ${timer.elapsed_ms()} ms")
+}

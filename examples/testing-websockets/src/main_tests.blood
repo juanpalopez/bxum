@@ -1,0 +1,47 @@
+namespace testing_websockets
+
+priv fn talk(port: u16) -> Option<bxum.ws.Message> needs { std.sys.Net, std.sys.Random } fails { bxum.ws.WebSocketError } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) else { fail .Io }
+    let ws = bxum.ws.WebSocketClient.handshake(move fd, "localhost", "/echo", [])?
+    defer ws.disconnect()
+    ws.send(bxum.ws.Message.text("foo"))?
+    ws.recv()?
+}
+
+/// A server on a port that is free, and a client that connects to it like any other.
+test "with a server" {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    provide { std.sys.Host, std.tasks.PoolTasks, bxum.server.Peers.Unknown } {
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(0))?
+        let port = listener.port() ?? 0
+        scope {
+            let client = fork {
+                let answer = try talk(port)
+                stop.now()
+                answer
+            }
+            let served = try bxum.server.serve_until(move listener, bxum.server.ServeConfig { stops_on_signals: false }, stop, { mut r => app(mut r) })
+            let answer = client.join_ok()
+            served?
+            assert answer? == .Some(bxum.ws.Message.text("You said: foo"))
+        }
+    }
+}
+
+/// The handler gets what a client would send, and what it sends is read as a client would.
+test "without a server" {
+    let sent = std.bytes.Bytes.new()
+    bxum.ws.write_message(mut sent, bxum.ws.Message.text("foo"), .Some([1, 2, 3, 4]))?
+    provide { std.sys.Net.Live } {
+        let ask = bxum.Request.new(.Get, "/echo")
+            .with_header("connection", "upgrade")
+            .with_header("upgrade", "websocket")
+            .with_header("sec-websocket-version", "13")
+            .with_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        let res = bxum.oneshot_with(move ask, sent.view_of(), { mut r => app(mut r) })?
+        assert res.status == .SwitchingProtocols
+        let reader = bxum.ws.FrameReader.new(.Client)
+        assert reader.read(res.bytes())?.message == .Some(bxum.ws.Message.text("You said: foo"))
+    }
+}

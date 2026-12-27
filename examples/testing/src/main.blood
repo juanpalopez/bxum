@@ -1,0 +1,24 @@
+/// An app whose tests are what to look at: see `main_tests.blood`.
+/// axum's example: testing
+///
+///     blood test examples/testing
+namespace testing
+
+@derive(std.Json)
+struct Reply { data: std.json.Value }
+
+/// Apart from `main`, so that tests can call it without a server.
+pub fn app(mut r: bxum.Router) needs { std.Log, std.sys.Clock } {
+    bxum.layers.trace_http(mut r, bxum.layers.TraceOptions {}) { mut r =>
+        r.get0("/", { => "Hello, World!" })
+        r.post("/json", { (body: bxum.Json<std.json.Value>) -> bxum.Json<Reply> => bxum.Json { value: Reply { data: body.value.clone() } } })
+        r.get("/requires-connect-info", { (info: bxum.ConnectInfo) -> str => "Hi ${info.addr}" })
+    }
+}
+
+/// The address of a client comes from C: see `bxum.peers`.
+pub fn main() fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, std.os.Libc, bxum.peers.Libc } {
+        bxum.server.serve(3000, { mut r => app(mut r) })?
+    }
+}

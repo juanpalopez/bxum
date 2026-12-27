@@ -21,9 +21,9 @@ pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
 }
 ```
 
-Run an example with `blood run hello_world.main`, `todos.main` (a JSON API), `chat.main` (WebSockets and server-sent events) or `processes.main` (several processes on one port). Run the tests with `blood test`.
+Run an example with `blood run hello_world.main`. There are over forty of them, among them nearly all of axum's: see [examples](examples/README.md). Start with `todos` (a JSON API), `chat` (WebSockets and server-sent events) or `postgres`.
 
-`tests/outside.sh` builds projects outside this workspace that take the packages from Git, and `tests/bench.sh` puts the server under load.
+Run the tests with `blood test`. `tests/examples.sh` runs the examples and asks them what their headers say to ask, `tests/outside.sh` builds projects outside this workspace that take the packages from Git, and `tests/bench.sh` puts the server under load.
 
 ## Packages
 
@@ -54,8 +54,8 @@ Two of axum's crates have no counterpart. Blood has no re-exports, so a separate
 To use them, name each package in `package.blood`, all at the same version, with the access it asks for in its own `package.blood`:
 
 ```blood
-Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.3.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
-Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.3.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.4.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
+Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.4.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
 ```
 
 ## How an app works
@@ -85,14 +85,19 @@ Handlers are plain blocking functions. They capture the app's state and use its 
 | `WebSocketUpgrade` | `bxum.ws.websocket_events(mut r, path, options, on_open, on_message, on_close)`, or `bxum.ws.websocket(mut r, path, options, body)` |
 | `Sse` | `r.sse(path, body)` |
 | `CookieJar`, `SignedCookieJar`, `PrivateCookieJar` | the same names |
+| `Body::from_stream` | `r.stream(methods, path, head, body)`, or `r.respond(methods, path, handler)` where the head is not known before |
+| `CONNECT` in a `tower::service_fn` | `r.tunnel(head, body)` with `Wire.relay` |
+| `Response::extensions` | `Response.extensions` |
 | tower-http's `ServeDir`, `CorsLayer`, `TraceLayer`, `CompressionLayer` | `bxum.layers.serve_dir`, `bxum.layers.cors`, `bxum.layers.trace_http`, `bxum.layers.compression` |
+| tower's `TimeoutLayer`, `ConcurrencyLimitLayer` with `LoadShedLayer` | `bxum.layers.timeout`, `bxum.layers.concurrency_limit` |
 | `axum::serve(..).with_graceful_shutdown(..)` | `bxum.server.serve`; `bxum.server.serve_until` with a `bxum.server.Stop` |
+| `listenfd` | `bxum.server.listen_inherited` |
 
 ## The server
 
 One task waits on all connections. A connection takes a worker only while its handler runs, so idle connections and slow clients cost a few kilobytes and no thread. The pool starts with one worker for each CPU and grows, up to 250, when handlers block. `bxum.server.ServeConfig` has the limits and timeouts.
 
-A stream or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 250 less one for each CPU may be open at once, and more get a 503.
+A stream, a tunnel or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 250 less one for each CPU may be open at once, and more get a 503.
 
 ### WebSockets
 
@@ -108,7 +113,7 @@ Blood has no unwinding, so a trap in a handler (an index out of bounds, an overf
 
 ## What is different
 
-- HTTP/1.1 only, no HTTP/2 or TLS.
+- HTTP/1.1 only, no HTTP/2 or TLS. The example `tls-server` puts Blood's own TLS in front.
 - Extractors get a request body that was read as a whole, up to the route's limit (2 MiB unless set). A `r.receive` route reads it piece by piece instead. `Multipart` holds the whole form as well; `r.receive_multipart` goes through the parts of a form of any size.
 - No tower: middleware is a function, and there is no `Service` to plug in.
 - `ConnectInfo` needs C's `getpeername`. An app that wants it depends on `bxum.peers` with `allow_ffi: true`, declares `ffi: Ffi {}` in its own package file, and provides `std.os.Libc` and `bxum.peers.Libc`. The rate limiter needs it too, to tell peers apart.

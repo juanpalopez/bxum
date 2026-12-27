@@ -89,28 +89,52 @@ pub fn Listener.close(move l: Listener) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move fd)
 }
 
-/// Stops a server from another task: `stop.now()`.
-pub struct Stop { priv is_set: std.sync.Atomic<bool>, priv waker: std.sync.Mutex<Option<std.sys.Waker>> }
+/// Stops a server from another task: `stop.now()`. Several servers may share one.
+pub struct Stop { priv is_set: std.sync.Atomic<bool>, priv wakers: std.sync.Mutex<StopWakers> }
 
-pub fn Stop.new() -> Stop { Stop { is_set: std.sync.Atomic.new(false), waker: std.sync.Mutex.new<Option<std.sys.Waker>>(.None) } }
+/// The servers that run, by number.
+priv struct StopWakers { last_id: u64 = 0, list: Vec<StopWaker> = Vec.new_linear<StopWaker>() }
+
+priv struct StopWaker { id: u64, waker: std.sys.Waker }
+
+pub fn Stop.new() -> Stop { Stop { is_set: std.sync.Atomic.new(false), wakers: std.sync.Mutex.new(StopWakers {}) } }
 
 /// Has the server finish the requests it is running and return. Works before it started, too.
 pub fn Stop.now(s: Stop) {
     s.is_set.store(true, .Release)
-    s.waker.with { mut w => if w is .Some(w) { w.wake() } }
+    s.wakers.with { mut w => for one in w.list.view_linear() { one.waker.wake() } }
 }
 
 pub fn Stop.is_set(s: Stop) -> bool { s.is_set.load(.Acquire) }
 
-/// Lets the server be woken, or no longer.
-priv fn attach_waker(s: Stop, move waker: Option<std.sys.Waker>) {
-    let old = s.waker.with { mut w => std.mem.replace(mut w, move waker) }
-    if move old is .Some(w) { w.release() }
+/// Has [[Stop.now]] wake a server, whose number comes back.
+priv fn attach_waker(s: Stop, move waker: std.sys.Waker) -> u64 {
+    s.wakers.with { mut w =>
+        w.last_id += 1
+        w.list.push_linear(StopWaker { id: w.last_id, waker })
+        w.last_id
+    }
+}
+
+priv fn detach_waker(s: Stop, id: u64) {
+    s.wakers.with { mut w =>
+        for i in 0..w.list.len_linear() {
+            if w.list[i].id != id { continue }
+            if (try w.list.swap_remove(i)) is .Ok(one) { release_stop_waker(move one) }
+            break
+        }
+    }
+}
+
+priv fn release_stop_waker(move one: StopWaker) {
+    let StopWaker { waker, .. } = move one
+    waker.release()
 }
 
 pub fn Stop.release(move s: Stop) {
-    let Stop { waker, .. } = move s
-    if std.sync.Mutex.into_inner(move waker) is .Some(w) { w.release() }
+    let Stop { wakers, .. } = move s
+    let StopWakers { list, .. } = std.sync.Mutex.into_inner(move wakers)
+    Vec.drain_with(move list) { move one => release_stop_waker(move one) }
 }
 
 /// Looks up the peer address of a connection, for [[bxum.ConnectInfo]] and [[bxum.Request]]'s
@@ -167,7 +191,7 @@ priv fn run_server(move listener: Listener, config: ServeConfig, stop: Stop, sto
             fail .Io { error }
         },
     }
-    attach_waker(stop, .Some(waker.share()))
+    let stop_id = attach_waker(stop, waker.share())
     let hub = Hub {
         config,
         limits: HeadLimits { max_bytes: config.max_head_bytes, max_target: config.max_target_bytes, max_headers: config.max_headers },
@@ -190,7 +214,7 @@ priv fn run_server(move listener: Listener, config: ServeConfig, stop: Stop, sto
         hub.ready.close()
         Vec.drain_with(move tasks) { move t => t.join_ok() }
     }
-    attach_waker(stop, .None)
+    detach_waker(stop, stop_id)
     let Hub { ready, back, rings, waker, .. } = move hub
     std.sync.Channel.close(rings)
     std.sync.Channel.release(move rings)
