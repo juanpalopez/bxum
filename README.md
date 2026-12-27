@@ -51,11 +51,11 @@ fn app(mut r: bxum.Router) needs { std.sys.Fs } {
 
 Two of axum's crates have no counterpart. Blood has no re-exports, so a separate `axum-core` would put a longer name on every request and response; it is the folder `core` of `bxum` instead. And a derive is declared with its trait, so there is no `axum-macros`.
 
-To use them, name each package in `package.blood`, all at the same commit, with the access it asks for in its own `package.blood`:
+To use them, name each package in `package.blood`, all at the same version, with the access it asks for in its own `package.blood`:
 
 ```blood
-Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", rev: "COMMIT", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
-Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", rev: "COMMIT", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.2.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
+Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.2.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
 ```
 
 ## How an app works
