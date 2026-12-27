@@ -1,7 +1,49 @@
+/// Answers with the response of another request, piece by piece as it arrives.
+/// axum's example: reqwest-response
+///
+///     curl -N localhost:3000
 namespace client_response
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+fn copy_answer(url: str, mut out: bxum.Wire) needs { http.Client, std.sys.Net } {
+    let ask = http.ClientRequest.get(url).with_timeout(.streaming())
+    let answer = match try http.Client.open(ask) {
+        .Ok(a) => a,
+        .Err(e) => {
+            let _ = out.start(bxum.IntoResponse.into_response((bxum.StatusCode.BadGateway, e.describe())))
+            return
+        },
+    }
+    let (status, headers, from) = http.OpenedResponse.into_parts(move answer)
+    defer { let _ = try http.Client.close_body(move from) }
+    let head = bxum.Response.new(.from_u16(status))
+    if headers.get("content-type") is .Some(kind) { head.headers.append("content-type", kind) }
+    if !out.start(move head) { return }
+    loop {
+        match try http.Client.read_body(mut from, 65_536) {
+            .Ok(piece) => if !out.write(piece.data) || piece.done { return },
+            .Err(_) => return out.abort(),
+        }
+    }
+}
+
+pub fn app(mut r: bxum.Router, url: str) needs { http.Client, std.sys.Net, std.tasks.Tasks } {
+    r.respond(bxum.MethodFilter.GET, "/", { (_u: (), mut out: bxum.Wire) -> () => copy_answer(url, mut out) })
+    // The other request goes here.
+    r.stream(
+        bxum.MethodFilter.GET,
+        "/stream",
+        { (_u: ()) -> bxum.Response => bxum.Response {} },
+        { (_u: (), mut out: bxum.Wire) -> () =>
+            for i in 0..5 {
+                if !out.write("$i\n") || (try std.tasks.sleep(std.time.seconds(1))) is .Err(_) { break }
+            }
+        },
+    )
+}
 
 pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+    let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client) } {
+        bxum.server.serve(3000, { mut r => app(mut r, "http://127.0.0.1:3000/stream") })?
+    }
 }

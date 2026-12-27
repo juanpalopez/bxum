@@ -1,7 +1,170 @@
+/// Logs people in with their Discord account, by OAuth 2.0.
+/// axum's example: oauth
+///
+/// Make an application at https://discord.com/developers/applications, allow it to redirect to
+/// http://127.0.0.1:3000/auth/authorized, and start this with its id and secret:
+///
+///     CLIENT_ID=.. CLIENT_SECRET=.. blood run oauth.main
+///
+/// Then open http://127.0.0.1:3000. `REDIRECT_URL`, `AUTH_URL`, `TOKEN_URL` and `USER_URL` change the
+/// addresses.
 namespace oauth
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+const COOKIE: str = "SESSION"
+const STATE_COOKIE: str = "OAUTH_STATE"
 
-pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+pub struct Config {
+    client_id: str,
+    client_secret: str,
+    redirect_url: str = "http://127.0.0.1:3000/auth/authorized",
+    auth_url: str = "https://discord.com/api/oauth2/authorize",
+    token_url: str = "https://discord.com/api/oauth2/token",
+    user_url: str = "https://discord.com/api/users/@me",
+    /// Encrypts the session, which the cookie holds: there is none to look up. A new key at each
+    /// start logs everyone out.
+    key: bxum.extra.CookieKey,
+}
+
+@derive(std.Json)
+struct User { id: str, avatar: Option<str> = .None, username: str }
+
+@derive(std.Json)
+struct Token { access_token: str }
+
+@derive(bxum.Params)
+struct AuthQuery { response_type: str, client_id: str, redirect_uri: str, scope: str, state: str }
+
+@derive(bxum.Params)
+struct TokenForm { grant_type: str, code: str, redirect_uri: str, client_id: str, client_secret: str }
+
+/// What the login page sends back.
+@derive(bxum.Params)
+struct AuthRequest { code: str, state: str }
+
+/// Something failed that is not the visitor's to know.
+struct AppError {}
+
+impl bxum.IntoResponse for AppError {
+    fn into_response(move _x: AppError) -> bxum.Response {
+        bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, "Something went wrong"))
+    }
+}
+
+fn failed(why: str) -> AppError needs { std.Log } {
+    std.Log.error("application error", [.Str("why", why)])
+    AppError {}
+}
+
+/// A cookie that scripts cannot read, and that other sites' requests do not carry.
+fn cookie(name: str, value: str) -> bxum.extra.Cookie {
+    bxum.extra.Cookie.new(name, value).with_path("/").with_http_only(true).with_secure(true).with_same_site(.Lax)
+}
+
+fn current_user(headers: bxum.HeaderMap, c: Config) -> Option<User> {
+    let jar = bxum.extra.PrivateCookieJar.from_headers(headers, c.key)
+    let .Some(session) = jar.get(COOKIE) else { return .None }
+    (try std.json.decode<User>(session.value)).ok()
+}
+
+fn index(headers: bxum.HeaderMap, c: Config) -> str {
+    match current_user(headers, c) {
+        .Some(u) => "Hey ${u.username}! You're logged in!\nYou may now access `/protected`.\nLog out with `/logout`.",
+        .None => "You're not logged in.\nVisit `/auth/discord` to do so.",
+    }
+}
+
+/// Sends the visitor to Discord, with a random number that only their browser knows as well: it
+/// shows later that they began the login themselves.
+fn start_login(c: Config) -> (bxum.extra.PrivateCookieJar, bxum.Redirect) needs { std.sys.Random, std.Log } fails { AppError } {
+    let state = std.enc.hex_str(std.sys.Random.bytes(16) ?? fail failed("no random bytes"))
+    let jar = bxum.extra.PrivateCookieJar.new(c.key)
+    jar.add(cookie(STATE_COOKIE, state).with_max_age(600)) ?? fail failed("no random bytes")
+    let to = c.auth_url.clone()
+    bxum.extra.append_query(mut to, AuthQuery {
+        response_type: "code",
+        client_id: c.client_id.clone(),
+        redirect_uri: c.redirect_url.clone(),
+        scope: "identify",
+        state,
+    })
+    (jar, bxum.Redirect.to(to))
+}
+
+/// Swaps the code that came back for a token, and the token for the user.
+fn fetch_user(code: str, c: Config) -> User needs { http.Client, std.Log } fails { AppError } {
+    let form = ""
+    bxum.extra.append_query(mut form, TokenForm {
+        grant_type: "authorization_code",
+        code: code.clone(),
+        redirect_uri: c.redirect_url.clone(),
+        client_id: c.client_id.clone(),
+        client_secret: c.client_secret.clone(),
+    })
+    let options = http.RequestOptions { headers: [("content-type", "application/x-www-form-urlencoded"), ("accept", "application/json")] }
+    // Without the `?` of a query.
+    let token = ask_api<Token>(http.ClientRequest.post(c.token_url).with_text_body(form[1..].clone()), options)?
+    ask_api<User>(http.ClientRequest.get(c.user_url), http.RequestOptions { bearer: .Some(token.access_token) })?
+}
+
+/// The JSON that a successful answer holds.
+fn ask_api<T: std.Json>(move ask: http.ClientRequest, options: http.RequestOptions) -> T needs { http.Client, std.Log } fails { AppError } {
+    let ask = ask.with_options(options) ?? fail failed("a header field is not valid")
+    match try { http.Client.execute(ask)?.filter_status_ok()?.json<T>()? } {
+        .Ok(value) => value,
+        .Err(e) => fail failed(e.describe()),
+    }
+}
+
+fn finish_login(query: AuthRequest, headers: bxum.HeaderMap, c: Config) -> Result<(bxum.extra.PrivateCookieJar, bxum.Redirect), bxum.StatusCode>
+    needs { http.Client, std.sys.Random, std.Log } fails { AppError } {
+    let jar = bxum.extra.PrivateCookieJar.from_headers(headers, c.key)
+    let is_ours = match jar.get(STATE_COOKIE) { .Some(s) => std.crypto.ct_eq(s.value, query.state), .None => false }
+    if !is_ours { return .Err(.BadRequest) }
+    let user = fetch_user(query.code, c)?
+    jar.remove(cookie(STATE_COOKIE, ""))
+    jar.add(cookie(COOKIE, std.json.encode(user))) ?? fail failed("no random bytes")
+    .Ok((jar, bxum.Redirect.to("/")))
+}
+
+fn log_out(headers: bxum.HeaderMap, c: Config) -> (bxum.extra.PrivateCookieJar, bxum.Redirect) {
+    let jar = bxum.extra.PrivateCookieJar.from_headers(headers, c.key)
+    jar.remove(cookie(COOKIE, ""))
+    (jar, bxum.Redirect.to("/"))
+}
+
+pub fn app(mut r: bxum.Router, c: Config) needs { http.Client, std.sys.Random, std.Log } {
+    r.get("/", { (headers: bxum.HeaderMap) -> str => index(headers, c) })
+    r.get0("/auth/discord", { => try start_login(c) })
+    r.get2("/auth/authorized", { (query: bxum.Query<AuthRequest>, headers: bxum.HeaderMap) -> bxum.Response =>
+        bxum.IntoResponse.into_response(try finish_login(query.value, headers, c))
+    })
+    r.get("/protected", { (headers: bxum.HeaderMap) -> Result<str, bxum.Redirect> =>
+        match current_user(headers, c) {
+            .Some(u) => .Ok("Welcome to the protected area :)\nHere's your info:\n${std.json.encode(u)}"),
+            .None => .Err(bxum.Redirect.temporary("/auth/discord")),
+        }
+    })
+    r.get("/logout", { (headers: bxum.HeaderMap) -> (bxum.extra.PrivateCookieJar, bxum.Redirect) => log_out(headers, c) })
+}
+
+/// Reads the settings, and names the one that is missing.
+fn config() -> Config needs { std.sys.Env, std.sys.Random } fails { std.sys.IoError, bxum.extra.CookieError } {
+    let key = bxum.extra.CookieKey.generate()?
+    let c = Config { client_id: required("CLIENT_ID")?, client_secret: required("CLIENT_SECRET")?, key }
+    if std.sys.Env.var("REDIRECT_URL") is .Some(url) { c.redirect_url = url }
+    if std.sys.Env.var("AUTH_URL") is .Some(url) { c.auth_url = url }
+    if std.sys.Env.var("TOKEN_URL") is .Some(url) { c.token_url = url }
+    if std.sys.Env.var("USER_URL") is .Some(url) { c.user_url = url }
+    c
+}
+
+fn required(name: str) -> str needs { std.sys.Env } fails { std.sys.IoError } {
+    std.sys.Env.var(name) ?? fail std.sys.IoError { kind: .NotFound, path: "the variable $name" }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError, bxum.extra.CookieError } {
+    provide { http.Client.Host, std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+        let c = config()?
+        bxum.server.serve(3000, { mut r => app(mut r, c) })?
+    }
 }

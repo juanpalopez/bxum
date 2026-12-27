@@ -1,0 +1,11 @@
+namespace templates
+
+test "what is put in a page is escaped" {
+    provide { std.sys.Net.Live } {
+        let home = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r) })?
+        assert home.headers.get("content-type") == .Some("text/html; charset=utf-8")
+        assert home.text().contains("<li>routing</li>")
+        let greeting = bxum.oneshot(bxum.Request.new(.Get, "/greet/%3Cb%3EFoo%3C%2Fb%3E"), { mut r => app(mut r) })?
+        assert greeting.text().contains("<p>Hello, &lt;b&gt;Foo&lt;/b&gt;!</p>")
+    }
+}

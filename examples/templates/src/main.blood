@@ -1,6 +1,37 @@
+/// Pages from HTML templates, which escape what is put in them.
+/// axum's examples: templates, templates-minijinja
+///
+///     curl localhost:3000
+///     curl 'localhost:3000/greet/<b>you</b>'
 namespace templates
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+/// The frame of every page.
+fn page(title: str, content: html.Html) -> bxum.Html {
+    let whole = html"""
+        <!doctype html>
+        <html>
+          <head><title>$title</title></head>
+          <body>
+            <nav><a href="/">Home</a> <a href="/greet/you">Greet</a></nav>
+            <h1>$title</h1>
+            $content
+          </body>
+        </html>
+        """
+    bxum.Html { text: whole.into_str() }
+}
+
+fn home() -> bxum.Html {
+    let words = [html"<li>$word</li>" for word in ["routing", "extractors", "middleware"]]
+    page("Home", html"<ul>${html.Html.concat(words)}</ul>")
+}
+
+fn greet(name: bxum.Path<str>) -> bxum.Html { page("Greeting", html"<p>Hello, ${name.value}!</p>") }
+
+pub fn app(mut r: bxum.Router) {
+    r.get0("/", home)
+    r.get("/greet/{name}", greet)
+}
 
 pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
     provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }

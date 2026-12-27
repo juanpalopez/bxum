@@ -1,7 +1,104 @@
+/// Passes requests on to another server, and its answers back as they come.
+/// axum's example: reverse-proxy
+///
+///     curl -i localhost:3000
+///     curl -i localhost:3000/nowhere
 namespace reverse_proxy
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+const TARGET: str = "http://127.0.0.1:4000"
 
-pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+/// Fields that are about one connection, not about the message.
+fn is_hop_by_hop(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-authenticate" | "proxy-authorization" | "te" | "trailer" | "transfer-encoding" | "upgrade" => true,
+        _ => false,
+    }
+}
+
+/// What is passed on. A body over the limit of the route is refused before that.
+@derive(bxum.FromRequest)
+struct Incoming { method: bxum.Method, uri: bxum.Uri, headers: bxum.HeaderMap, body: Vec<u8> }
+
+/// The request to make of the other server.
+fn outgoing(req: Incoming) -> http.ClientRequest fails { bxum.StatusCode } {
+    let method: http.Method = match req.method {
+        .Get => .Get,
+        .Head => .Head,
+        .Post => .Post,
+        .Put => .Put,
+        .Delete => .Delete,
+        .Patch => .Patch,
+        .Options => .Options,
+        _ => fail .NotImplemented,
+    }
+    let ask = http.ClientRequest.new(method, "$TARGET${req.uri.text()}").with_timeout(.streaming())
+    for f in req.headers.fields() {
+        if is_hop_by_hop(f.name) || f.name == "host" || f.name == "content-length" { continue }
+        ask = ask.with_added_header(f.name, f.value) ?? fail .BadRequest
+    }
+    if req.body.is_empty() { ask } else { ask.with_bytes_body(req.body.clone()) }
+}
+
+fn refuse(mut out: bxum.Wire, status: bxum.StatusCode, why: str) needs { std.sys.Net } {
+    let _ = out.start(bxum.IntoResponse.into_response((status, "$why\n")))
+}
+
+fn forward(req: Incoming, mut out: bxum.Wire) needs { http.Client, std.sys.Net } {
+    let ask = match try outgoing(req) { .Ok(a) => a, .Err(status) => return refuse(mut out, status, status.reason()) }
+    let answer = match try http.Client.open(ask) {
+        .Ok(a) => a,
+        .Err(e) => return refuse(mut out, .BadGateway, e.describe()),
+    }
+    let (status, headers, from) = http.OpenedResponse.into_parts(move answer)
+    defer { let _ = try http.Client.close_body(move from) }
+    let head = bxum.Response.new(.from_u16(status))
+    for h in headers.entries() {
+        if !is_hop_by_hop(h.name) { head.headers.append(h.name, std.text.from_utf8_lossy(h.value)) }
+    }
+    if !out.start(move head) { return }
+    loop {
+        match try http.Client.read_body(mut from, 65_536) {
+            .Ok(piece) => if !out.write(piece.data) || piece.done { return },
+            // The client must not take a part for the whole.
+            .Err(_) => return out.abort(),
+        }
+    }
+}
+
+pub fn app(mut r: bxum.Router) needs { http.Client, std.sys.Net } {
+    r.respond(bxum.MethodFilter.ANY, "/", forward)
+    r.respond(bxum.MethodFilter.ANY, "/{*path}", forward)
+}
+
+/// The server behind it.
+fn target(mut r: bxum.Router) { r.get0("/", { => "Hello, world!" }) }
+
+fn serve_target(stop: bxum.server.Stop) needs { bxum.server.Serving } fails { bxum.server.ServeError } {
+    let listener = bxum.server.listen(std.sys.SocketAddr.localhost(4000))?
+    let config = bxum.server.ServeConfig { stops_on_signals: false }
+    bxum.server.serve_until(move listener, config, stop, { mut r => target(mut r) })?
+}
+
+/// Two servers, as in the example `cors`.
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError } {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    let client = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(client) } {
+        // Before any task starts, so that every thread leaves the signals to the server.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(3000))?
+        scope {
+            let other = fork {
+                let done = try serve_target(stop)
+                stop.now()
+                done
+            }
+            let done = try bxum.server.serve_until(move listener, bxum.server.ServeConfig {}, stop, { mut r => app(mut r) })
+            stop.now()
+            other.join_ok()?
+            done?
+        }
+    }
 }

@@ -1,0 +1,14 @@
+namespace reverse_proxy
+
+test "status, fields and body go through" {
+    provide { std.sys.Net.Live, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on(.Post, .Target { target: "/a/b?c=1" }, 201, "made")
+        let ask = bxum.Request.new(.Post, "/a/b?c=1").with_header("x-a", "1").with_header("connection", "close").with_body("body")
+        let res = bxum.oneshot(move ask, { mut r => app(mut r) })?
+        assert res.status == .Created && res.text() == "made"
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 1 && sent[0].headers.get("x-a") == .Some("1") && !sent[0].headers.contains("connection")
+        assert bxum.oneshot(bxum.Request.new(.Get, "/unknown"), { mut r => app(mut r) })?.status == .BadGateway
+        assert bxum.oneshot(bxum.Request.new(.Trace, "/"), { mut r => app(mut r) })?.status == .NotImplemented
+    }
+}

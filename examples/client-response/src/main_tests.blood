@@ -1,0 +1,10 @@
+namespace client_response
+
+test "the other server's answer is passed on" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/there", 203, "0\n1\n")
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r, "http://x/there") })?
+        assert res.status == .NonAuthoritative && res.text() == "0\n1\n"
+        assert bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r, "http://x/gone") })?.status == .BadGateway
+    }
+}

@@ -1,0 +1,51 @@
+namespace oauth
+
+priv fn ask(path: str, cookies: str, c: Config) -> bxum.Response needs { http.Client, std.sys.Net, std.sys.Random, std.Log } {
+    let req = bxum.Request.new(.Get, path)
+    if !cookies.is_empty() { req = req.with_header("cookie", cookies) }
+    bxum.oneshot(move req, { mut r => app(mut r, c) }) ?? bxum.Response.new(.NotImplemented)
+}
+
+/// What a browser sends back of the cookies `res` sets.
+priv fn kept(res: bxum.Response) -> str {
+    std.text.join([c[0..std.bytes.find_byte(c, 0, c.len(), ';')].clone() for c in res.headers.get_all("set-cookie") if !c.contains("Max-Age=0")], "; ")
+}
+
+test "a login, from the first redirect to the logout" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.Log.Null, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/oauth2/token", 200, r#"{"access_token":"t0ken","token_type":"Bearer"}"#)
+        http.ClientStubCtrl.on_get("/api/users/@me", 200, r#"{"id":"1","avatar":null,"username":"ann","discriminator":"0"}"#)
+        let c = Config { client_id: "app&1", client_secret: "s", key: bxum.extra.CookieKey.generate()? }
+        assert ask("/protected", "", c).headers.get("location") == .Some("/auth/discord")
+
+        let start = ask("/auth/discord", "", c)
+        let to = (start.headers.get("location") ?? "").to_owned()
+        assert start.status == .SeeOther && to.starts_with("https://discord.com/api/oauth2/authorize?response_type=code&client_id=app%261&")
+        let state = to[std.text.rfind(to, "=")? + 1..].clone()
+
+        // Someone else's state, and none.
+        assert ask("/auth/authorized?code=x&state=0", kept(start), c).status == .BadRequest
+        assert ask("/auth/authorized?code=x&state=$state", "", c).status == .BadRequest
+
+        let back = ask("/auth/authorized?code=x&state=$state", kept(start), c)
+        assert back.status == .SeeOther && back.headers.get("location") == .Some("/")
+        let sent = http.ClientStubCtrl.requests()
+        assert sent[1].headers.get("authorization") == .Some("Bearer t0ken")
+
+        assert ask("/", kept(back), c).text().starts_with("Hey ann!")
+        assert ask("/protected", kept(back), c).text().contains(r#""username":"ann""#)
+        assert ask("/", "SESSION=forged", c).text().starts_with("You're not logged in.")
+        assert kept(ask("/logout", kept(back), c)) == ""
+    }
+}
+
+test "a login server that fails is not the visitor's to see" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.Log.Null, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/api/oauth2/token", 401, "secret reasons")
+        let c = Config { client_id: "a", client_secret: "s", key: bxum.extra.CookieKey.generate()? }
+        let start = ask("/auth/discord", "", c)
+        let to = (start.headers.get("location") ?? "").to_owned()
+        let res = ask("/auth/authorized?code=x&state=${to[std.text.rfind(to, "=")? + 1..]}", kept(start), c)
+        assert res.status == .InternalServerError && res.text() == "Something went wrong"
+    }
+}

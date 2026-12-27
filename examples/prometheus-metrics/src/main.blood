@@ -1,7 +1,80 @@
+/// Counts and times requests, and shows that to Prometheus on a port of its own.
+/// axum's example: prometheus-metrics
+///
+///     curl localhost:3000/fast
+///     curl localhost:3000/slow
+///     curl localhost:3001/metrics
 namespace prometheus_metrics
 
-fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+pub struct Metrics { registry: metrics.Registry, requests: metrics.CounterVec, durations: metrics.HistogramVec }
 
-pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
-    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+pub fn Metrics.new() -> Metrics fails { metrics.Error } {
+    let labels = ["method", "path", "status"]
+    let registry = metrics.Registry.new()
+    errdefer registry.close()
+    let requests = registry.counter_vec("http_requests_total", "Requests answered.", labels)?
+    errdefer requests.close()
+    let durations = registry.histogram_vec("http_requests_duration_seconds", "Time to answer.", labels, metrics.default_buckets())?
+    Metrics { registry, requests, durations }
+}
+
+pub fn Metrics.close(move m: Metrics) {
+    let Metrics { registry, requests, durations } = move m
+    requests.close()
+    durations.close()
+    registry.close()
+}
+
+/// Uses the pattern of the route, as the paths themselves could be without number.
+fn track(m: Metrics, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let method = req.method.as_str().to_owned()
+    let path = (req.matched_path() ?? "").to_owned()
+    let res = next(mut req)
+    let labels = [method, path, "${res.status.as_u16()}"]
+    m.requests.inc(labels) ?? ()
+    m.durations.observe(labels, timer.elapsed_ns().to_f64() / 1e9) ?? ()
+    res
+}
+
+pub fn app(mut r: bxum.Router, m: Metrics) needs { std.sys.Clock, std.tasks.Tasks } {
+    r.route_layer_with(m, track) { mut r =>
+        r.get0("/fast", { => () })
+        r.get0("/slow", { => { let _ = try std.tasks.sleep(std.time.seconds(1)) } })
+    }
+}
+
+pub fn metrics_app(mut r: bxum.Router, m: Metrics) {
+    r.get0("/metrics", { => bxum.Response.of(std.bytes.of_str(m.registry.export_prometheus()), metrics.CONTENT_TYPE_PROMETHEUS) })
+}
+
+fn serve_metrics(m: Metrics, stop: bxum.server.Stop) needs { bxum.server.Serving } fails { bxum.server.ServeError } {
+    let listener = bxum.server.listen(std.sys.SocketAddr.localhost(3001))?
+    let config = bxum.server.ServeConfig { stops_on_signals: false }
+    bxum.server.serve_until(move listener, config, stop, { mut r => metrics_app(mut r, m) })?
+}
+
+/// Two servers, as in the example `cors`: what `/metrics` says is not for everyone.
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError, metrics.Error } {
+    let m = Metrics.new()?
+    defer m.close()
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Before any task starts, so that every thread leaves the signals to the server.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(3000))?
+        scope {
+            let other = fork {
+                let done = try serve_metrics(m, stop)
+                stop.now()
+                done
+            }
+            let done = try bxum.server.serve_until(move listener, bxum.server.ServeConfig {}, stop, { mut r => app(mut r, m) })
+            stop.now()
+            other.join_ok()?
+            done?
+        }
+    }
 }

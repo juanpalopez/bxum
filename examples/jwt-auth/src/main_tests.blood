@@ -1,0 +1,35 @@
+namespace jwt_auth
+
+priv fn ask(move req: bxum.Request, keys: Keys) -> bxum.Response needs { std.sys.Net, std.sys.Clock } {
+    bxum.oneshot(move req, { mut r => app(mut r, keys) }) ?? bxum.Response.new(.NotImplemented)
+}
+
+priv fn login(body: str, keys: Keys) -> bxum.Response needs { std.sys.Net, std.sys.Clock } {
+    ask(bxum.Request.new(.Post, "/authorize").with_header("content-type", "application/json").with_body(body), keys)
+}
+
+priv fn enter(token: str, keys: Keys) -> bxum.Response needs { std.sys.Net, std.sys.Clock } {
+    ask(bxum.Request.new(.Get, "/protected").with_header("authorization", "Bearer $token"), keys)
+}
+
+test "a token of ours opens the door, and no other" {
+    let keys = Keys.new("s".repeat(32))?
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let auth = std.json.decode<AuthBody>(login(r#"{"client_id":"foo","client_secret":"bar"}"#, keys).text())?
+        assert enter(auth.access_token, keys).text().contains("Email: b@b.com\nCompany: ACME")
+        assert enter(auth.access_token, Keys.new("t".repeat(32))?).status == .Unauthorized
+        assert enter("nonsense", keys).text() == r#"{"error":"Invalid token"}"#
+        assert ask(bxum.Request.new(.Get, "/protected"), keys).status == .Unauthorized
+        let old = jwt.sign_typed(jwt.Header.new(.HS256), Claims { sub: "a", company: "b", exp: 1 }, keys.signing)?
+        assert enter(old, keys).status == .Unauthorized
+    }
+}
+
+test "only who knows the secret gets a token" {
+    let keys = Keys.new("s".repeat(32))?
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        assert login(r#"{"client_id":"foo","client_secret":"baz"}"#, keys).status == .Unauthorized
+        assert login(r#"{"client_id":"foo"}"#, keys).text() == r#"{"error":"Missing credentials"}"#
+    }
+    assert (try Keys.new("short")) is .Err(_)
+}

@@ -125,6 +125,10 @@ pub fn Wire.start(mut w: Wire, move res: Response) -> bool needs { std.sys.Net }
 /// Frames what [[Wire.write]] sends as HTTP/1.1 chunks from here on.
 pub fn Wire.start_chunks(mut w: Wire) { w.is_chunked = true }
 
+/// Gives the response up in the middle of its body: the connection breaks, so the peer does not take
+/// what it got for the whole.
+pub fn Wire.abort(mut w: Wire) { w.is_broken = true }
+
 /// Ends a chunked body.
 pub fn Wire.finish_chunks(mut w: Wire) needs { std.sys.Net } {
     if w.is_chunked { let _ = w.send_raw(b"0\r\n\r\n") }

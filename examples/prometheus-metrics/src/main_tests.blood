@@ -1,0 +1,14 @@
+namespace prometheus_metrics
+
+test "requests are counted by route" {
+    let m = Metrics.new()?
+    defer m.close()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for _ in 0..2 { let _ = bxum.oneshot(bxum.Request.new(.Get, "/fast"), { mut r => app(mut r, m) })? }
+        let _ = bxum.oneshot(bxum.Request.new(.Get, "/elsewhere"), { mut r => app(mut r, m) })?
+        let text = bxum.oneshot(bxum.Request.new(.Get, "/metrics"), { mut r => metrics_app(mut r, m) })?.text()
+        assert text.contains(r#"http_requests_total{method="GET",path="/fast",status="200"} 2"#)
+        assert text.contains(r#"http_requests_duration_seconds_count{method="GET",path="/fast",status="200"} 2"#)
+        assert !text.contains("elsewhere")
+    }
+}
