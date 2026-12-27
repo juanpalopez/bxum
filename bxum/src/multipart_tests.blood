@@ -1,0 +1,125 @@
+namespace bxum
+
+/// Every part of `body` as `name|file|type|text;`, or the rejection's message.
+priv fn parts_of(body: [u8], limits: MultipartLimits = MultipartLimits {}) -> str {
+    let m = Multipart.new(body.to_vec(), "XX")
+    m.limits = limits
+    let out = ""
+    while true {
+        match try m.next_field() {
+            .Ok(.Some(f)) => out.push("${f.name ?? "-"}|${f.file_name ?? "-"}|${f.content_type ?? "-"}|${f.text()};"),
+            .Ok(.None) => return out,
+            .Err(e) => return "$out!${e.message}",
+        }
+    }
+    out
+}
+
+priv fn part_named(disposition: str, data: str) -> str { "--XX\r\nContent-Disposition: form-data; $disposition\r\n\r\n$data\r\n" }
+
+test "multipart: fields and files" {
+    let body = "${part_named("name=\"a\"", "one")}--XX\r\ncontent-disposition: form-data; name=\"f\"; filename=\"x.txt\"\r\nContent-Type: text/plain\r\n\r\ntwo\r\nlines\r\n--XX--\r\n"
+    assert parts_of(body) == "a|-|-|one;f|x.txt|text/plain|two\r\nlines;"
+}
+
+test "multipart: preamble, epilogue, padding, and nothing at all" {
+    assert parts_of("hello\r\n--XX \t\r\n\r\n1\r\n--XX--trailing\r\n--XX\r\n") == "-|-|-|1;"
+    assert parts_of("--XX--") == ""
+    assert parts_of("--XX--\r\n") == ""
+}
+
+test "multipart: empty parts" {
+    assert parts_of("${part_named("name=a", "")}${part_named("name=b", "")}--XX--") == "a|-|-|;b|-|-|;"
+    assert parts_of("--XX\r\n\r\n\r\n--XX--") == "-|-|-|;"
+}
+
+test "multipart: text like the boundary inside data" {
+    for data in ["--XX", "a--XX--b", "\r\n--X", "\r\n-XX", "\n--XX\n", "\r--XX", "\r\n\r\n--"] {
+        assert parts_of("${part_named("name=a", data)}--XX--") == "a|-|-|$data;"
+    }
+}
+
+test "multipart: file names" {
+    for (given, want) in [
+        ("filename=\"a\\\"b.txt\"", "a\"b.txt"),
+        ("filename=\"C:\\dir\\x.txt\"", "C:\\dir\\x.txt"),
+        ("filename=\"a;b.txt\"", "a;b.txt"),
+        ("filename=\"naïve.txt\"", "naïve.txt"),
+        ("filename=\"plain\"; filename*=UTF-8''%E2%82%AC%20rates", "€ rates"),
+        ("filename*=iso-8859-1'en'%A3", "£"),
+        ("filename=\"plain\"; filename*=UTF-8''%ff", "plain"),
+        ("filename=\"plain\"; filename*=nonsense", "plain"),
+        ("filename=\"\"", ""),
+    ] { assert parts_of("${part_named("name=a; $given", "x")}--XX--") == "a|$want|-|x;" }
+}
+
+test "multipart: broken bodies fail" {
+    let good = "${part_named("name=\"a\"", "one")}--XX--"
+    // Every cut before the closing delimiter is noticed.
+    for n in 0..good.len() { assert parts_of(good[0..n]).contains("!") }
+    assert parts_of(good) == "a|-|-|one;"
+    for bad in ["--XXY\r\n\r\n1\r\n--XX--", "--XX\n\n1\n--XX--", "--XX\r\nno colon\r\n\r\n1\r\n--XX--", "--XX\r\nbad name: x\r\n\r\n1\r\n--XX--", "--XX\r\nA: \u{1}\r\n\r\n1\r\n--XX--"] {
+        assert parts_of(bad).contains("!")
+    }
+    assert parts_of(b"--XX\r\nA: \xff\r\n\r\n1\r\n--XX--").contains("!")
+}
+
+test "multipart: limits" {
+    let two = "${part_named("name=a", "1")}${part_named("name=b", "2")}--XX--"
+    assert parts_of(two, MultipartLimits { parts: 2 }) == "a|-|-|1;b|-|-|2;"
+    assert parts_of(two, MultipartLimits { parts: 1 }) == "a|-|-|1;!Request payload is too large"
+    assert parts_of("--XX\r\n${"A: b\r\n".repeat(32)}\r\n1\r\n--XX--") == "-|-|-|1;"
+    assert parts_of("--XX\r\n${"A: b\r\n".repeat(33)}\r\n1\r\n--XX--").contains("!")
+    assert parts_of("--XX\r\nA: ${"b".repeat(9_000)}\r\n\r\n1\r\n--XX--").contains("!field headers exceed")
+}
+
+test "multipart: a part of 1 MiB, and one of almost-boundaries, in linear time" {
+    let big = "x".repeat(1_048_576)
+    assert parts_of("${part_named("name=a", big)}--XX--").len() == big.len() + 7
+    let hostile = "\r\n--X".repeat(200_000)
+    assert parts_of("${part_named("name=a", hostile)}--XX--").len() == hostile.len() + 7
+}
+
+test "multipart: mutated bodies never trap" (seed: u64, mut random: std.Tape) {
+    let base = "--XX\r\nContent-Disposition: form-data; name=\"a\"; filename*=UTF-8''%41\r\nContent-Type: text/plain\r\n\r\none\r\n${part_named("name=\"b\\\"\"", "two")}--XX--"
+    let source: [u8] = base
+    for _ in 0..50 {
+        let b = source.to_vec()
+        for _ in 0..random.pick(6) + 1 {
+            let at = random.pick(b.len())
+            let c = b"\r\n-X\";=%\\'*\x00\xff"[random.pick(13)]
+            if random.pick(2) == 0 { b[at] = c } else { b.truncate(at + 1) }
+        }
+        // No part holds more than the body did; a broken byte may show as three.
+        assert parts_of(b).len() <= 3 * b.len() + 200
+        let text = std.text.from_utf8_lossy(b)
+        let _ = multipart_boundary("multipart/form-data; $text")
+    }
+}
+
+priv fn upload_names(mut r: Router) {
+    r.post("/", { (form: Multipart) -> Result<str, Rejection> => try {
+        let out = ""
+        let at = MultipartCursor {}
+        while form.read_field(mut at)? is .Some(f) { out.push("${f.name ?? "-"}=${f.text()} ") }
+        out
+    } })
+}
+
+priv fn upload(content_type: str, body: str) -> str needs { std.sys.Net } {
+    let req = Request.new(.Post, "/").with_header("content-type", content_type).with_body(body)
+    match try oneshot(move req, { mut r => upload_names(mut r) }) { .Ok(res) => "${res.status.as_u16()} ${res.text()}", .Err(_) => "no route" }
+}
+
+test "multipart: as an extractor" {
+    provide { std.sys.Net.Live } {
+        let body = "${part_named("name=a", "1")}--XX--"
+        assert upload("multipart/form-data; boundary=XX", body) == "200 a=1 "
+        assert upload("Multipart/Form-Data; charset=utf-8; Boundary=\"XX\"", body) == "200 a=1 "
+        for bad in ["multipart/form-data", "multipart/form-data; boundary=", "multipart/mixed; boundary=XX", "text/plain", "multipart/form-data; boundary=\"a \"", "multipart/form-data; boundary=${"a".repeat(71)}"] {
+            assert upload(bad, body) == "400 Invalid `boundary` for `multipart/form-data` request"
+        }
+        assert upload("multipart/form-data; boundary=XX", "--XX").starts_with("400 ")
+        assert upload("multipart/form-data; boundary=XX", "x".repeat(2_097_153)).starts_with("413 ")
+    }
+}

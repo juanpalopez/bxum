@@ -11,7 +11,7 @@ pub enum RejectionKind {
     // Json
     JsonSyntax, JsonData, MissingJsonContentType,
     // Body
-    BodyTooLarge, BodyTaken, InvalidUtf8,
+    BodyTooLarge, BodyTaken, BodyBroken, BodyTimeout, InvalidUtf8,
     // Multipart
     InvalidMultipart, InvalidBoundary,
     // Headers, cookies and hosts
@@ -44,10 +44,11 @@ pub fn Rejection.status(r: Rejection) -> StatusCode {
         .MissingPathParams | .MissingExtension | .MissingMatchedPath | .MissingNestedPath
         | .MissingConnectInfo | .BodyTaken => .InternalServerError,
         .InvalidPathParams | .InvalidQuery | .JsonSyntax | .InvalidUtf8 | .InvalidMultipart | .InvalidBoundary
-        | .MissingHeader | .InvalidHeader | .MissingHost => .BadRequest,
+        | .MissingHeader | .InvalidHeader | .MissingHost | .BodyBroken => .BadRequest,
         .InvalidForm | .JsonData => .UnprocessableEntity,
         .InvalidFormContentType | .MissingJsonContentType => .UnsupportedMediaType,
         .BodyTooLarge => .PayloadTooLarge,
+        .BodyTimeout => .RequestTimeout,
         .NotUpgradable => .UpgradeRequired,
         .Custom { status } => status,
     }

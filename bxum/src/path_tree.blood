@@ -29,7 +29,13 @@ priv enum SegmentKind {
 
 priv struct PathEdge { kind: SegmentKind, to: u32 }
 
-priv struct PathNode { edges: Vec<PathEdge> = [], entry: Option<u32> = .None }
+priv struct PathNode {
+    /// The children along literal segments, so that many siblings cost no more than one.
+    literals: Map<str, u32> = Map.new<str, u32>(),
+    /// The children along captures and rests, the most specific first.
+    edges: Vec<PathEdge> = [],
+    entry: Option<u32> = .None,
+}
 
 pub struct PathTree {
     priv nodes: Vec<PathNode> = [],
@@ -142,16 +148,21 @@ priv fn parse_segment(pattern: str, segment: str, is_last: bool) -> SegmentKind 
 /// Sort key of an edge: lower is tried first. Longer surrounding text is more specific.
 priv fn edge_rank(kind: SegmentKind) -> u64 {
     match kind {
-        .Literal { .. } => 0,
         .Capture { before, after, .. } => 1_000_000 - std.num.min(before.len() + after.len(), 999_999),
-        .Rest { .. } => 2_000_000,
+        .Literal { .. } | .Rest { .. } => 2_000_000,
     }
 }
 
 /// The child of `node` along `kind`, which is added after the edges that rank as high.
 priv fn child_for(mut t: PathTree, node: u32, kind: SegmentKind) -> u32 {
-    for e in t.nodes[node.to_u64()].edges { if e.kind == kind { return e.to } }
     let to = t.nodes.len().to_u32()
+    if kind is .Literal { text } {
+        if t.nodes[node.to_u64()].literals.get_view(text) is .Some(old) { return old.to_owned() }
+        t.nodes.push(PathNode {})
+        t.nodes[node.to_u64()].literals.insert(text.clone(), to)
+        return to
+    }
+    for e in t.nodes[node.to_u64()].edges { if e.kind == kind { return e.to } }
     t.nodes.push(PathNode {})
     let rank = edge_rank(kind)
     let at: u64 = 0
@@ -178,10 +189,14 @@ priv fn find_entry(t: PathTree, node: u32, path: str, at: u64, mut params: Vec<P
     if at > path.len() { return here.entry }
     let end = std.bytes.find_byte(path, at, path.len(), '/')
     let segment = path[at..end]
+    if here.literals.get_view_str(segment) is .Some(to) {
+        if find_entry(t, to.to_owned(), path, end + 1, mut params) is .Some(entry) { return .Some(entry) }
+    }
     for e in here.edges {
         let mark = params.len()
         match e.kind {
-            .Literal { text } => { if text != segment { continue } },
+            // Literals are in the map.
+            .Literal { .. } => continue,
             .Capture { name, before, after } => {
                 if segment.len() <= before.len() + after.len() || !segment.starts_with(before) || !segment.ends_with(after) { continue }
                 params.push(PathParam { name: name.clone(), value: segment[before.len()..segment.len() - after.len()].clone() })

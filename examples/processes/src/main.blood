@@ -1,0 +1,16 @@
+/// Three processes on one port. `/items/9` crashes the one that answers it; the others go on, and
+/// a new one takes its place. tests/processes.sh checks that.
+namespace processes
+
+const ITEMS: [str; 2] = ["tea", "bread"]
+
+fn app(mut r: bxum.Router) needs { std.sys.Process } {
+    r.get0("/pid", { => "${std.sys.Process.pid()}" })
+    r.get("/items/{i}", { (i: bxum.Path<u64>) -> str => ITEMS[i.value].clone() })
+}
+
+pub fn main() needs { bxum.Peers } fails { bxum.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        bxum.serve_processes(3, std.sys.SocketAddr.localhost(3000), bxum.ServeConfig {}, { mut r => app(mut r) })?
+    }
+}

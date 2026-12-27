@@ -49,8 +49,11 @@ pub struct ServeConfig {
 pub linear struct Listener { priv fd: std.os.Fd }
 
 /// Listens on a TCP address; port 0 picks a free one.
-pub fn listen(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { ServeError } {
-    match try std.sys.Net.listen(addr, .{ backlog: 1024 }) { .Ok(fd) => Listener { fd }, .Err(error) => fail .Io { error } }
+pub fn listen(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { ServeError } { listen_with(addr, .{ backlog: 1024 })? }
+
+/// Listens on a TCP address with `options`.
+pub fn listen_with(addr: std.sys.SocketAddr, options: std.sys.ListenOptions) -> Listener needs { std.sys.Net } fails { ServeError } {
+    match try std.sys.Net.listen(addr, options) { .Ok(fd) => Listener { fd }, .Err(error) => fail .Io { error } }
 }
 
 /// Listens on a Unix socket at `path`, which must not exist.
@@ -132,6 +135,13 @@ pub fn serve_with(move listener: Listener, config: ServeConfig, app: (mut Router
 /// `with_graceful_shutdown`. Returns once every connection is closed.
 pub fn serve_until(move listener: Listener, config: ServeConfig, stop: Stop, app: (mut Router) -> () from {})
     needs { Serving } fails { ServeError } {
+    run_server(move listener, config, stop, false, app)?
+}
+
+/// [[serve_until]]; with `stops_on_stdin_end`, the end of standard input stops the server too,
+/// which is how [[serve_processes]] tells its workers.
+priv fn run_server(move listener: Listener, config: ServeConfig, stop: Stop, stops_on_stdin_end: bool, app: (mut Router) -> () from {})
+    needs { Serving } fails { ServeError } {
     let table = match try RouteTable.build(app) {
         .Ok(t) => t,
         .Err(error) => {
@@ -140,7 +150,7 @@ pub fn serve_until(move listener: Listener, config: ServeConfig, stop: Stop, app
         },
     }
     let Listener { fd } = move listener
-    let r = match try open_reactor(move fd, config) { .Ok(r) => r, .Err(error) => fail .Io { error } }
+    let r = match try open_reactor(move fd, config, stops_on_stdin_end) { .Ok(r) => r, .Err(error) => fail .Io { error } }
     let waker = match try r.poller.waker(std.sys.WAKE_TOKEN) {
         .Ok(w) => w,
         .Err(error) => {

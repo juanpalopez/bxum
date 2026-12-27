@@ -109,7 +109,7 @@ priv fn Conn.read_more(mut c: Conn, hub: Hub) -> Step needs { std.sys.Net, std.s
     let was_empty = c.wire.inbox().is_empty()
     // Every open connection keeps its buffer: only a body is worth a big one.
     let max: u64 = if c.stage is .Body { .. } { 65_536 } else { 4_096 }
-    match c.wire.try_fill(max) {
+    match fill_wire(mut c.wire, max) {
         .Bytes => {},
         .Blocked => return .Read,
         .Closed => return .Close,
@@ -145,6 +145,7 @@ priv fn Conn.step_head(mut c: Conn, from: u64, hub: Hub, mut date: DateClock, ap
     }
     c.wire.consume(end)
     let route = hub.table.find(head.method, head.uri.path)
+    if route.receives { return c.run_receiver(move head, route, hub, mut date, app) }
     match head.framing {
         .Empty => return c.respond(move head, route, .Ready { bytes: [] }, false, hub, mut date, app),
         .Length { len } => if len > route.body_limit {
@@ -153,7 +154,7 @@ priv fn Conn.step_head(mut c: Conn, from: u64, hub: Hub, mut date: DateClock, ap
         },
         .Chunked => {},
     }
-    if head.expect_continue && c.wire.inbox().is_empty() && !c.wire.send_now(b"HTTP/1.1 100 Continue\r\n\r\n") { return .Close }
+    if head.expect_continue && c.wire.inbox().is_empty() && !send_now(c.wire, b"HTTP/1.1 100 Continue\r\n\r\n") { return .Close }
     c.deadline = deadline_in(hub.config.body_timeout)
     c.stage = .Body { head, route, chunks: ChunkDecoder {}, data: std.bytes.Bytes.new() }
     .Go
@@ -385,11 +386,40 @@ priv fn Conn.run_stream(
     .Go
 }
 
+/// Runs a [[Router.receive]] handler, which reads the body from the socket by itself. It holds the
+/// worker meanwhile, so it counts as a stream.
+priv fn Conn.run_receiver(mut c: Conn, move head: ParsedHead, route: RouteMatch, hub: Hub, mut date: DateClock, app: (mut Router) -> () from {}) -> Step
+    needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let ParsedHead { method, uri, version, headers, keep_alive, framing, expect_continue } = move head
+    let running = hub.streams.fetch_add(1, .AcqRel)
+    defer { let _ = hub.streams.fetch_sub(1, .AcqRel) }
+    if running >= hub.max_streams {
+        c.queue(Response.new(.ServiceUnavailable).with_header("retry-after", "1"), version, false, .Linger, mut date)
+        return .Go
+    }
+    let progress = BodyProgress {
+        framing,
+        limit: route.body_limit,
+        timeout_ns: std.num.max(hub.config.body_timeout.ns, 0).to_u64(),
+        owes_continue: expect_continue,
+        is_done: framing is .Empty,
+    }
+    let body = BodyStream { wire: std.mem.replace(mut c.wire, Wire {}), progress }
+    let req = Request { method, uri, version, headers, body: .Taken, peer: c.peer }
+    let res = answer_reading(route, mut req, mut body, app)
+    let BodyStream { wire, progress } = move body
+    forget_wire(std.mem.replace(mut c.wire, move wire))
+    if res.headers.is_refused() || res.body is .Stream { res = Response.new(.InternalServerError) }
+    let closes = !keep_alive || hub.draining.load(.Acquire) || says_close(res.headers)
+    c.queue(move res, version, false, if !progress.is_done { .Linger } else if closes { .Close } else { .KeepAlive }, mut date)
+    .Go
+}
+
 /// Gives up on a peer that took too long. One that was sending a request is told so, if its
 /// socket takes the answer at once.
 priv fn time_out_conn(move c: Conn) needs { std.sys.Net, std.sys.Fs } {
     let is_reading = c.stage is .Body { .. } || (c.stage is .Head { .. } && !c.wire.inbox().is_empty())
-    if is_reading { let _ = c.wire.send_now(b"HTTP/1.1 408 Request Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") }
+    if is_reading { let _ = send_now(c.wire, b"HTTP/1.1 408 Request Timeout\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") }
     close_conn(move c)
 }
 
@@ -408,7 +438,7 @@ priv enum Filled { Bytes, Blocked, Closed }
 priv enum SentPart { Bytes { count: u64 }, Blocked, Closed }
 
 /// Reads at most `max` bytes once from a non-blocking socket onto the inbox.
-priv fn Wire.try_fill(mut w: Wire, max: u64) -> Filled needs { std.sys.Net } {
+priv fn fill_wire(mut w: Wire, max: u64) -> Filled needs { std.sys.Net } {
     let .Some(fd) = w.fd else { return .Closed }
     match try std.sys.Net.recv_upto(fd, mut w.inbox, max) {
         .Ok(0) => .Closed,
@@ -427,7 +457,7 @@ priv fn Wire.try_send2(w: Wire, a: [u8], b: [u8]) -> SentPart needs { std.sys.Ne
 }
 
 /// Sends a short message that an idle socket always has room for. Answers whether all of it went.
-priv fn Wire.send_now(w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
+priv fn send_now(w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
     w.try_send2(bytes, []) == SentPart.Bytes { count: bytes.len() }
 }
 

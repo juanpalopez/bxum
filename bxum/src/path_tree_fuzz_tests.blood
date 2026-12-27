@@ -1,0 +1,65 @@
+namespace bxum
+
+/// Whether `pattern` matches `path`, and how specifically: for each segment 2 for literal text,
+/// 1 for a capture, 0 for the rest. The first difference between two patterns decides.
+priv fn naive_match(pattern: str, path: str) -> Option<Vec<u64>> {
+    let want = pattern.split("/")
+    let have = path.split("/")
+    let score: Vec<u64> = []
+    for i in 1..want.len() {
+        if want[i].starts_with("{*") {
+            // The rest has to hold something.
+            if i >= have.len() || (i + 1 == have.len() && have[i].is_empty()) { return .None }
+            score.push(0)
+            return .Some(score)
+        }
+        if i >= have.len() { return .None }
+        if want[i].starts_with("{") {
+            if have[i].is_empty() { return .None }
+            score.push(1)
+        } else {
+            if want[i] != have[i] { return .None }
+            score.push(2)
+        }
+    }
+    if want.len() == have.len() { .Some(score) } else { .None }
+}
+
+priv fn is_more_specific(a: [u64], b: [u64]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] != b[i] { return a[i] > b[i] } }
+    a.len() > b.len()
+}
+
+priv fn random_path(mut random: std.Tape, parts: [str]) -> str {
+    let out = ""
+    for _ in 0..random.pick(4) + 1 {
+        out.push("/")
+        out.push(parts[random.pick(parts.len())])
+    }
+    out
+}
+
+test "the tree finds what trying every pattern finds" (seed: u64, mut random: std.Tape) {
+    let t = PathTree.new()
+    let patterns: Vec<str> = []
+    for _ in 0..random.pick(12) + 1 {
+        let p = random_path(mut random, ["a", "b", "{x}", "{x}", ""])
+        if random.pick(4) == 0 { p.push("/{*r}") }
+        if (try t.insert(p)) is .Ok(i) && i.to_u64() == patterns.len() { patterns.push(p) }
+    }
+    for _ in 0..40 {
+        let path = random_path(mut random, ["a", "b", "c", ""])
+        let best: Option<u64> = .None
+        let best_score: Vec<u64> = []
+        for i in 0..patterns.len() {
+            if naive_match(patterns[i], path) is .Some(score) && (best is .None || is_more_specific(score, best_score)) {
+                best = .Some(i)
+                best_score = score.clone()
+            }
+        }
+        match t.lookup(path) {
+            .Some(m) => { assert best == .Some(m.entry.to_u64()) },
+            .None => { assert best is .None },
+        }
+    }
+}

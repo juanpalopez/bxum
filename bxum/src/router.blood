@@ -33,7 +33,14 @@ priv struct RoutePlace { scopes: Vec<u32> = [], leaf: u32 = 0 }
 @derive(Copy, Eq)
 priv enum Miss { NotFound, MethodNotAllowed }
 
-priv struct RouteEndpoint { methods: MethodFilter, place: RoutePlace, body_limit: u64, miss_depth: u64 }
+priv struct RouteEndpoint {
+    methods: MethodFilter,
+    place: RoutePlace,
+    body_limit: u64,
+    miss_depth: u64,
+    /// Whether it is a [[Router.receive]] route.
+    receives: bool = false,
+}
 
 /// The fallbacks of one [[Router.nest]] prefix, or of the app (`prefix` empty).
 priv struct RouteFallback {
@@ -73,6 +80,8 @@ pub struct RouteMatch {
     priv pattern: Option<str> = .None,
     /// How many body bytes the route takes.
     pub body_limit: u64 = DEFAULT_BODY_LIMIT,
+    /// Whether the handler reads the body itself ([[Router.receive]]).
+    priv receives: bool = false,
 }
 
 /// The body limit where no [[Router.body_limit]] is set: 2 MiB.
@@ -92,6 +101,10 @@ pub linear struct Router {
     /// The connection, while the body of a [[Router.stream]] route is written.
     priv wire: Wire = Wire {},
     priv is_streaming: bool = false,
+    /// Where the body on `wire` stands, while a [[Router.receive]] route is answered.
+    priv incoming: BodyProgress = BodyProgress {},
+    /// Whether the route being named is a [[Router.receive]] one.
+    priv names_receiver: bool = false,
     /// The scopes entered so far.
     priv scopes: Vec<u32> = [],
     priv next_scope: u32 = 0,
@@ -177,6 +190,7 @@ pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
             params: m.params,
             pattern: .Some(t.tree.pattern(m.entry).to_owned()),
             body_limit: e.body_limit,
+            receives: e.receives,
         }
     }
     t.miss_at(path, .MethodNotAllowed, shared_scopes(endpoints), .Some(allow_of(endpoints)))
@@ -246,13 +260,25 @@ priv const FALLBACK_TAIL: str = "/{*fallback}"
 ///
 /// A successful answer to CONNECT has no body and no framing headers (RFC 9110 section 9.3.6).
 pub fn RouteMatch.answer(m: RouteMatch, mut req: Request, app: (mut Router) -> ()) -> Response from {} {
+    let body = BodyStream { wire: Wire {}, progress: BodyProgress { limit: m.body_limit } }
+    let out = answer_reading(m, mut req, mut body, app)
+    let BodyStream { wire, .. } = move body
+    forget_wire(move wire)
+    out
+}
+
+/// [[RouteMatch.answer]] for a [[Router.receive]] route, whose handler reads `body`.
+priv fn answer_reading(m: RouteMatch, mut req: Request, mut body: BodyStream, app: (mut Router) -> ()) -> Response from {} {
     req.original = .Some(req.uri.clone())
     let r = m.router(mut req)
+    forget_wire(std.mem.replace(mut r.wire, std.mem.replace(mut body.wire, Wire {})))
+    r.incoming = body.progress
     app(mut r)
     let out = r.take_out()
     req = std.mem.replace(mut r.req, empty_request())
-    let Router { wire, .. } = move r
-    forget_wire(move wire)
+    let Router { wire, incoming, .. } = move r
+    forget_wire(std.mem.replace(mut body.wire, move wire))
+    body.progress = incoming
     if req.method is .Connect && out.status.is_success() {
         out.headers.remove("content-length")
         out.headers.remove("transfer-encoding")
@@ -331,6 +357,7 @@ priv fn Router.endpoint(r: Router, methods: MethodFilter, leaf: u32) -> RouteEnd
         place: RoutePlace { scopes: r.scopes.clone(), leaf },
         body_limit: r.body_limit,
         miss_depth: r.miss_depth ?? r.scopes.len(),
+        receives: r.names_receiver,
     }
 }
 

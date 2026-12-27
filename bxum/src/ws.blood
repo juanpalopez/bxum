@@ -175,7 +175,7 @@ pub fn WebSocket.recv_timeout(mut ws: WebSocket, timeout_ns: u64) -> RecvTimeout
     let deadline = deadline_after(timeout_ns)
     while !ws.is_done {
         if ws.take()? is .Some(m) { return .Message { message: m } }
-        match ws.wait_readable(deadline) {
+        match wait_wire(ws.wire, deadline) {
             .Some(true) => ws.fill()?,
             .Some(false) => return .Timeout,
             .None => ws.fail_with(.Io)?,
@@ -290,23 +290,6 @@ priv fn WebSocket.fail_with(mut ws: WebSocket, move e: WebSocketError) needs { s
 /// What [[WebSocket.wait_select]] woke for.
 priv enum Woke<T> { Socket, Channel, Item { item: T }, Timeout, Failed }
 
-/// Waits until the socket is readable (`.Some(true)`) or `deadline` passes (`.Some(false)`);
-/// `.None` when the wait fails. A wire without a socket is always readable: its inbox is all
-/// there is.
-priv fn WebSocket.wait_readable(ws: WebSocket, deadline: u64) -> Option<bool> needs { std.sys.Poll } {
-    let .Some(fd) = ws.wire.fd else { return .Some(true) }
-    let s = std.sync.IoSlot.new()
-    let won: Option<bool> = try {
-        let io = s.io(fd.borrow(), std.sys.Interest.of(.Readable))?
-        Option.Some(std.sync.wait_any(mut s, [io], .Some(deadline))? is .Some)
-    } catch {
-        std.sys.IoError { .. } => .None,
-        std.tasks.Cancelled {} => .None,
-    }
-    let _ = try std.sync.IoSlot.close(move s)
-    won
-}
-
 /// Waits until the socket is readable, `rx` has an item or is closed, or `deadline` passes. An
 /// item the wait itself took from `rx` comes back as `.Item`.
 priv fn WebSocket.wait_select<T: std.Portable>(ws: WebSocket, rx: std.sync.Receiver<T>, deadline: Option<u64>) -> Woke<T> needs { std.sys.Poll } {
@@ -330,12 +313,6 @@ priv fn WebSocket.wait_select<T: std.Portable>(ws: WebSocket, rx: std.sync.Recei
         2 => .Timeout,
         _ => .Failed,
     }
-}
-
-/// `timeout_ns` from now on [[std.sync.wait_clock_ns]], short of the clock's last value.
-priv fn deadline_after(timeout_ns: u64) -> u64 {
-    let now = std.sync.wait_clock_ns()
-    if timeout_ns >= std.u64.MAX - 1 - now { std.u64.MAX - 1 } else { now + timeout_ns }
 }
 
 /// Sends a normal close frame unless one went out, as a handler that returns without closing

@@ -48,6 +48,7 @@ priv struct Reactor {
 
 priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
 priv const SIGNALS_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+priv const STDIN_TOKEN: std.sys.Token = std.sys.Token { raw: 3 }
 
 /// Requests that waited this long behind workers that are slower than one request each in the
 /// same time get more workers.
@@ -55,13 +56,14 @@ priv const PRESSURE_NS: u64 = 4_000_000
 
 priv fn token_of(slot: u64, generation: u32) -> std.sys.Token { std.sys.Token { raw: (generation.to_u64() << 32) | slot } }
 
-priv fn open_reactor(move listener: std.os.Fd, config: ServeConfig) -> Reactor
+priv fn open_reactor(move listener: std.os.Fd, config: ServeConfig, stops_on_stdin_end: bool) -> Reactor
     needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
     errdefer std.sys.Net.close_quiet(move listener)
     std.sys.Net.set_nonblocking(listener, true)?
     let poller = std.sys.Poll.open()?
     errdefer { let _ = try std.sys.Poll.close(mut poller) }
     std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER_TOKEN, std.sys.Interest.of(.Readable))?
+    if stops_on_stdin_end { std.sys.Poll.register(mut poller, 0, STDIN_TOKEN, std.sys.Interest.of(.Readable).with(.Edge))? }
     // Opened before the workers start: they inherit the blocked signals.
     let signals: Option<std.sys.SignalWatcher> = if config.stops_on_signals { .Some(open_signals(mut poller)?) } else { .None }
     let allowed = std.num.clamp(std.tasks.Tasks.carrier_limit().saturating_sub(4), 2, 250)
@@ -128,6 +130,10 @@ priv fn Reactor.time_to_wait(r: Reactor, hub: Hub, now: u64) -> Option<u64> {
 
 priv fn Reactor.on_event(mut r: Reactor, e: std.sys.PollEvent, hub: Hub) needs { Serving } {
     if e.token == LISTENER_TOKEN { return r.accept() }
+    if e.token == STDIN_TOKEN {
+        if e.hangup && r.drain_until is .None { r.start_drain(hub) }
+        return
+    }
     if e.token == SIGNALS_TOKEN {
         let came = false
         if r.signals is .Some(w) { came = (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_)) }
