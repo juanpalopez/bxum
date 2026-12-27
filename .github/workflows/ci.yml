@@ -3,9 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md"]
   pull_request:
-    paths-ignore: ["**.md"]
   workflow_dispatch:
 
 permissions:
@@ -50,3 +48,4 @@ jobs:
       - name: Build the examples
         run: for app in hello_world todos chat processes; do blood build $app.main --release -o "$RUNNER_TEMP/$app"; done
       - run: ./tests/processes.sh "$RUNNER_TEMP/processes"
+      - run: ./tests/outside.sh

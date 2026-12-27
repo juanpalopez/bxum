@@ -1,0 +1,20 @@
+/// An app in a project of its own that uses every package. `../outside.sh` builds and visits it.
+namespace outside
+
+@derive(bxum.extra.TypedPath)
+@bxum.extra.TypedPath(path: "/users/{id}")
+struct UserPath { id: u64 }
+
+fn app(mut r: bxum.Router) needs { std.sys.Fs, std.sys.Net } {
+    bxum.layers.cors(mut r, bxum.layers.Cors.permissive()) { mut r =>
+        r.get0("/", { => "Hello, World!" })
+        r.get("/ip", { (c: bxum.ConnectInfo) -> str => "from ${c.addr}" })
+        bxum.extra.typed_get(mut r, { (u: UserPath) -> str => "user ${u.id}" })
+        bxum.layers.serve_dir(mut r, "/static", "www")
+        bxum.ws.websocket(mut r, "/ws", bxum.ws.WebSocketOptions {}, { (_u: (), mut _ws: bxum.ws.WebSocket) -> () => () })
+    }
+}
+
+pub fn main() fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bxum.peers.Libc } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

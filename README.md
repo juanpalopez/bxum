@@ -23,6 +23,8 @@ pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
 
 Run an example with `blood run hello_world.main`, `todos.main` (a JSON API), `chat.main` (WebSockets and server-sent events) or `processes.main` (several processes on one port). Run the tests with `blood test`.
 
+`tests/outside.sh` builds projects outside this workspace that take the packages from Git, and `tests/bench.sh` puts the server under load.
+
 ## Packages
 
 Split much as axum's crates are. An app needs `bxum` and `bxum.server`; the others are there when you want them.

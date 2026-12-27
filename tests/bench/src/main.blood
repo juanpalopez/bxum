@@ -1,0 +1,17 @@
+/// The app that `../bench.sh` puts under load.
+namespace bench
+
+@derive(std.Json)
+struct Order { id: u64, item: str, count: u64 }
+
+fn app(mut r: bxum.Router) {
+    r.get0("/", { => "Hello, World!" })
+    r.post("/orders", { (order: bxum.Json<Order>) -> bxum.Json<Order> =>
+        bxum.Json { value: Order { id: order.value.id + 1, item: order.value.item.clone(), count: order.value.count } }
+    })
+    for i in 0..1_000 { r.get("/routes/$i/{id}", { (id: bxum.Path<u64>) -> str => "${id.value}" }) }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}
