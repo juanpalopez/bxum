@@ -21,7 +21,7 @@ pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
 }
 ```
 
-Run an example with `blood run hello_world.main`. There are over forty of them, among them nearly all of axum's: see [examples](examples/README.md). Start with `todos` (a JSON API), `chat` (WebSockets and server-sent events) or `postgres`.
+In a fresh clone, `blood pkg fetch` gets the packages of Blood's own that some examples use. Then run an example with `blood run hello_world.main`. There are over forty of them, among them nearly all of axum's: see [examples](examples/README.md). Start with `todos` (a JSON API), `chat` (WebSockets and server-sent events) or `postgres`.
 
 Run the tests with `blood test`. `tests/examples.sh` runs the examples and asks them what their headers say to ask, `tests/outside.sh` builds projects outside this workspace that take the packages from Git, and `tests/bench.sh` puts the server under load.
 

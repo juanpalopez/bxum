@@ -3,6 +3,7 @@
 Each is a package of its own, and starts with what it shows and what to ask it. Run one from the root of the repository:
 
 ```sh
+blood pkg fetch     # once
 blood run todos.main
 ```
 
