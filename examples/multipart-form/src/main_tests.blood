@@ -1,0 +1,10 @@
+namespace multipart_form
+
+test "each file is described" {
+    let part = "--x\r\ncontent-disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\ncontent-type: text/plain\r\n\r\nhello\r\n"
+    let req = bxum.Request.new(.Post, "/").with_header("content-type", "multipart/form-data; boundary=x").with_body("$part$part--x--\r\n")
+    provide { std.sys.Net.Live } {
+        let line = "`file` (`a.txt`: `text/plain`) is 5 bytes\n"
+        assert bxum.oneshot(move req, { mut r => app(mut r) })?.text() == "$line$line"
+    }
+}

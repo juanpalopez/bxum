@@ -1,0 +1,63 @@
+/// Three ways to answer bad JSON with an error of one's own.
+/// axum's example: customize-extractor-error
+///
+///     curl -i localhost:3000/with-rejection -H 'content-type: application/json' -d '{}'
+///     curl -i localhost:3000/custom-extractor -H 'content-type: application/json' -d '{'
+///     curl -i localhost:3000/derived -d 'text'
+namespace customize_extractor_error
+
+@derive(std.Json)
+struct User { name: str }
+
+@derive(std.Json)
+struct ApiError { message: str, origin: str, @std.Json(omit_empty: true) path: str = "" }
+
+/// Rejects as `e` does, with the message in JSON.
+fn api_error(e: bxum.Rejection, origin: str, path: str) -> bxum.Rejection {
+    bxum.Rejection.with((e.status(), bxum.Json { value: ApiError { message: e.message.clone(), origin: origin.clone(), path: path.clone() } }))
+}
+
+/// 1. The handler takes the rejection and answers it. Good for one route.
+fn with_rejection(body: Result<bxum.Json<User>, bxum.Rejection>) -> Result<str, bxum.Rejection> {
+    match body {
+        .Ok(user) => .Ok(user.value.name.clone()),
+        .Err(e) => .Err(api_error(e, "with_rejection", "")),
+    }
+}
+
+/// 2. An extractor around bxum's. It can use other extractors for a better message, too.
+struct ApiJson<T: std.Json> { value: T }
+
+impl<T: std.Json> bxum.FromRequest for ApiJson<T> {
+    fn from_request(mut req: bxum.Request) -> ApiJson<T> fails { bxum.Rejection } {
+        let path: str = match req.matched_path() { .Some(p) => p.to_owned(), .None => "" }
+        match try req.extract<bxum.Json<T>>() {
+            .Ok(body) => ApiJson { value: body.value },
+            .Err(e) => fail api_error(e, "custom_extractor", path),
+        }
+    }
+}
+
+/// 3. A derived extractor that reads one field with a function of one's own.
+@derive(bxum.FromRequest)
+struct NewUser {
+    method: bxum.Method,
+    @bxum.FromRequest(from_request: read_user) user: User,
+}
+
+fn read_user(mut req: bxum.Request) -> User from {} fails { bxum.Rejection } {
+    match try req.extract<bxum.Json<User>>() {
+        .Ok(body) => body.value,
+        .Err(e) => fail api_error(e, "derived", ""),
+    }
+}
+
+pub fn app(mut r: bxum.Router) {
+    r.post("/with-rejection", with_rejection)
+    r.post("/custom-extractor", { (user: ApiJson<User>) -> str => user.value.name.clone() })
+    r.post("/derived", { (new: NewUser) -> str => "${new.method.as_str()} ${new.user.name}" })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

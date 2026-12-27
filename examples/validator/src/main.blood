@@ -1,0 +1,41 @@
+/// An extractor that also checks that the values make sense.
+/// axum's example: validator
+///
+///     curl -i 'localhost:3000?name='
+///     curl -i 'localhost:3000?name=LT'
+namespace validator
+
+/// What a type's values must hold beyond their shape. Fails with what to tell the client.
+pub trait Validate { fn validate(x: Self) fails { Invalid } }
+
+pub struct Invalid { message: str }
+
+/// A form that was checked.
+struct ValidatedForm<T> { value: T }
+
+impl<T: bxum.Params + Validate> bxum.FromRequest for ValidatedForm<T> {
+    fn from_request(mut req: bxum.Request) -> ValidatedForm<T> fails { bxum.Rejection } {
+        let form = req.extract<bxum.Form<T>>()?
+        if (try form.value.validate()) is .Err(e) {
+            fail bxum.Rejection.with((bxum.StatusCode.BadRequest, "Input validation error: [${e.message}]"))
+        }
+        ValidatedForm { value: form.value }
+    }
+}
+
+@derive(bxum.Params)
+struct NameInput { name: str = "" }
+
+impl Validate for NameInput {
+    fn validate(x: NameInput) fails { Invalid } {
+        if x.name.len() < 2 { fail Invalid { message: "name: Can not be empty or a single letter" } }
+    }
+}
+
+pub fn app(mut r: bxum.Router) {
+    r.get("/", { (form: ValidatedForm<NameInput>) -> str => "Hello, ${form.value.name}!" })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

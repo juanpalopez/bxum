@@ -1,0 +1,28 @@
+namespace compression
+
+priv const PRODUCT: str = r#"{"name":"foo","mainProduct":{"typeId":"product","id":"P1"}}"#
+
+priv fn send(body: [u8], coding: str, accept: str) -> bxum.Response needs { std.sys.Net } {
+    let req = bxum.Request.new(.Post, "/").with_header("content-type", "application/json").with_body(body)
+    if !coding.is_empty() { req = req.with_header("content-encoding", coding) }
+    if !accept.is_empty() { req = req.with_header("accept-encoding", accept) }
+    bxum.oneshot(move req, { mut r => app(mut r) }) ?? bxum.Response.new(.InternalServerError)
+}
+
+test "compressed requests are read" {
+    provide { std.sys.Net.Live } {
+        let plain: [u8] = PRODUCT
+        assert send(plain, "", "").text() == PRODUCT
+        assert send(std.compress.gzip.compress(plain), "gzip", "").text() == PRODUCT
+        assert send(plain, "gzip", "").status.is_client_error()
+    }
+}
+
+test "responses are compressed for those who ask" {
+    provide { std.sys.Net.Live } {
+        let res = send(PRODUCT, "", "gzip")
+        assert res.headers.get("content-encoding") == .Some("gzip")
+        assert std.text.from_utf8_lossy(std.compress.gzip.decompress(res.bytes(), 10_000)?) == PRODUCT
+        assert send(PRODUCT, "", "").headers.get("content-encoding") is .None
+    }
+}

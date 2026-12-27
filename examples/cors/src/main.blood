@@ -1,0 +1,58 @@
+/// A page on one port that may fetch from an API on another, thanks to CORS headers.
+/// axum's example: cors
+///
+/// Open http://localhost:3000 and look at the browser's console, or
+///
+///     curl -i localhost:4000/json -H 'origin: http://localhost:3000'
+namespace cors
+
+const PAGE: str = """
+<script>
+  fetch("http://localhost:4000/json").then((res) => res.json()).then((data) => console.log(data));
+</script>
+"""
+
+fn frontend(mut r: bxum.Router) { r.get0("/", { => bxum.Html { text: PAGE } }) }
+
+/// Lets the frontend's pages read the answers. Requests with a JSON body would also need
+/// `allow_headers: .List { names: ["content-type"] }`.
+pub fn backend(mut r: bxum.Router) {
+    let options = bxum.layers.Cors.new()
+    options.allow_origin = .List { origins: ["http://localhost:3000"] }
+    options.allow_methods = .List { methods: bxum.MethodFilter.GET }
+    bxum.layers.cors(mut r, options) { mut r =>
+        r.get0("/json", { => {
+            let words: Vec<str> = ["one", "two", "three"]
+            bxum.Json { value: words }
+        } })
+    }
+}
+
+fn serve_backend(stop: bxum.server.Stop) needs { bxum.server.Serving } fails { bxum.server.ServeError } {
+    let listener = bxum.server.listen(std.sys.SocketAddr.localhost(4000))?
+    let config = bxum.server.ServeConfig { stops_on_signals: false }
+    bxum.server.serve_until(move listener, config, stop, { mut r => backend(mut r) })?
+}
+
+/// Two servers in one program. A signal ends the first, and either takes the other with it.
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError } {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Before any task starts, so that every thread leaves the signals to the server.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer { let _ = try std.sys.Signals.close(move signals) }
+        let listener = bxum.server.listen(std.sys.SocketAddr.localhost(3000))?
+        scope {
+            let other = fork {
+                let done = try serve_backend(stop)
+                stop.now()
+                done
+            }
+            let done = try bxum.server.serve_until(move listener, bxum.server.ServeConfig {}, stop, { mut r => frontend(mut r) })
+            stop.now()
+            other.join_ok()?
+            done?
+        }
+    }
+}

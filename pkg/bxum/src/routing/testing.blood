@@ -25,7 +25,14 @@ pub fn oneshot_with(move req: Request, inbox: [u8], app: (mut Router) -> ()) -> 
     if res.body is .Stream && m.kind is .Turns {
         res.body = .Bytes { bytes: run_turns(m, mut req, inbox, app) }
     } else if res.body is .Stream {
-        let w = m.stream(mut req, Wire.of_bytes(inbox), app)
+        let w = Wire.of_bytes(inbox)
+        if m.kind is .Responds { w.expect_start(LateHead { version: req.version, fields: [], is_head: req.method is .Head }) }
+        w = m.stream(mut req, move w, app)
+        if w.is_expecting_start() { let _ = w.start(Response.new(.InternalServerError)) }
+        if take_started(mut w) is .Some(head) {
+            res.status = head.status
+            for f in head.headers.fields() { res.headers.append(f.name, f.value) }
+        }
         res.body = .Bytes { bytes: w.sent().to_vec() }
         w.close()
     }

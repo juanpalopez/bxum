@@ -1,0 +1,14 @@
+namespace customize_path_rejection
+
+priv fn get(path: str) -> str needs { std.sys.Net } {
+    let .Ok(res) = try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "the answer names the wrong part" {
+    provide { std.sys.Net.Live } {
+        assert get("/users/1/teams/2") == r#"200 {"user_id":1,"team_id":2}"#
+        assert get("/users/1/teams/x") == r#"400 {"message":"Invalid URL: Cannot parse `team_id` with value `x` to a `u32`","location":"team_id"}"#
+        assert get("/users/%ff/teams/2").starts_with("400 ")
+    }
+}

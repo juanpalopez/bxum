@@ -1,0 +1,100 @@
+/// One error type for an app: it answers in JSON, and keeps what only the log should say.
+/// axum's example: error-handling
+///
+///     curl -i localhost:3000/users -H 'content-type: application/json' -d '{"name":"ann"}'
+///     curl -i localhost:3000/users -H 'content-type: application/json' -d '{}'
+///
+/// Every third of the first fails: the client sees "Something went wrong", and the log says why.
+namespace error_handling
+
+@derive(std.Json)
+struct NewUser { name: str }
+
+@derive(std.Json)
+struct User { id: u64, name: str, created_at: u64 }
+
+/// What can go wrong in this app.
+enum AppError {
+    Rejected { rejection: bxum.Rejection },
+    NoTime { why: ClockError },
+}
+
+@derive(std.Json)
+struct ErrorBody { message: str }
+
+/// What a response tells the middleware about the error behind it.
+@derive(bind.Pack)
+struct Cause { text: str }
+
+impl bxum.ExtensionKey for Cause { fn extension_key() -> str { "error_handling.Cause" } }
+
+impl bxum.IntoResponse for AppError {
+    fn into_response(move x: AppError) -> bxum.Response {
+        match move x {
+            // The client's fault: tell it, and do not log it.
+            .Rejected { rejection } => {
+                let body = ErrorBody { message: rejection.message.clone() }
+                bxum.IntoResponse.into_response((rejection.status(), bxum.Json { value: body }))
+            },
+            // The app's fault: the details are not for the client.
+            .NoTime { why } => {
+                let body = ErrorBody { message: "Something went wrong" }
+                let cause = bxum.Extension { value: Cause { text: "$why" } }
+                bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, cause, bxum.Json { value: body }))
+            },
+        }
+    }
+}
+
+/// `bxum.Json`, with the app's error for a body that is not what it should be.
+fn read_json<T: std.Json + Clone>(body: Result<bxum.Json<T>, bxum.Rejection>) -> T fails { AppError } {
+    match body {
+        .Ok(json) => json.value.clone(),
+        .Err(e) => fail .Rejected { rejection: bxum.Rejection.new(e.kind, e.message) },
+    }
+}
+
+fn log_errors(mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { std.Log } {
+    let res = next(mut req)
+    if res.extensions.get<Cause>() is .Some(cause) {
+        std.Log.error("an unexpected error in a handler", [.Str("cause", cause.text)])
+    }
+    res
+}
+
+pub struct Users { ids: std.sync.Atomic<u64>, clock: Clock }
+
+pub fn Users.new() -> Users { Users { ids: std.sync.Atomic.new(1), clock: Clock { calls: std.sync.Atomic.new(1) } } }
+
+fn create(body: Result<bxum.Json<NewUser>, bxum.Rejection>, users: Users) -> bxum.Json<User> fails { AppError } {
+    let new = read_json<NewUser>(body)?
+    let created_at = match try users.clock.now() { .Ok(t) => t, .Err(why) => fail .NoTime { why } }
+    bxum.Json { value: User { id: users.ids.fetch_add(1, .Relaxed), name: new.name.clone(), created_at } }
+}
+
+pub fn app(mut r: bxum.Router, users: Users) needs { std.Log, std.sys.Clock } {
+    bxum.layers.trace_http(mut r, bxum.layers.TraceOptions {}) { mut r =>
+        r.layer(log_errors) { mut r =>
+            r.post("/users", { (body: Result<bxum.Json<NewUser>, bxum.Rejection>) -> Result<bxum.Json<User>, AppError> => try create(body, users) })
+        }
+    }
+}
+
+/// Stands for a library of someone else's, which fails now and then.
+struct Clock { calls: std.sync.Atomic<u64> }
+
+enum ClockError { FailedToGetTime }
+
+impl std.Show for ClockError { fn show(_x: ClockError, mut out: str) { out.push("failed to get time") } }
+
+fn Clock.now(c: Clock) -> u64 fails { ClockError } {
+    if c.calls.fetch_add(1, .Relaxed) % 3 == 0 { fail .FailedToGetTime }
+    1337
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    let users = Users.new()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+        bxum.server.serve(3000, { mut r => app(mut r, users) })?
+    }
+}

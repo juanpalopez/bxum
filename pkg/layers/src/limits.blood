@@ -1,0 +1,49 @@
+/// Limits on time and on how much runs at once, as tower's `TimeoutLayer`, `ConcurrencyLimitLayer`
+/// and `LoadShedLayer` set them.
+namespace bxum.layers
+
+/// Answers `408 Request Timeout` when a handler of `routes` takes longer than `limit`. Its waits
+/// end then: sleeping, receiving from a channel or reading a socket fail, as in any cancelled task.
+/// A handler that computes without waiting cannot be stopped, and is waited for. Each running
+/// request takes a second task, which watches the time.
+pub fn timeout(mut r: bxum.Router, limit: std.time.Duration, routes: (mut bxum.Router) -> ()) needs { std.tasks.Tasks } {
+    r.layer_with(limit, timeout_layer, routes)
+}
+
+priv fn timeout_layer(limit: std.time.Duration, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response
+    needs { std.tasks.Tasks } {
+    let is_late = std.sync.Atomic.new(false)
+    let res = bxum.Response {}
+    scope {
+        let handling = std.tasks.scope_token()
+        scope {
+            let watch = fork {
+                if (try std.tasks.sleep(limit)) is .Ok(_) {
+                    is_late.store(true, .Release)
+                    handling.cancel()
+                }
+            }
+            res = next(mut req)
+            watch.cancel()
+        }
+    }
+    if is_late.load(.Acquire) { bxum.Response.new(.RequestTimeout) } else { res }
+}
+
+/// How many requests run at once, for [[concurrency_limit]]. The app owns it and lends it.
+pub struct ConcurrencyLimit { priv max: u64, priv running: std.sync.Atomic<u64> }
+
+pub fn ConcurrencyLimit.new(max: u64) -> ConcurrencyLimit { ConcurrencyLimit { max, running: std.sync.Atomic.new(0) } }
+
+/// Lets as many requests run in `routes` at once as `limit` says, and answers the others with
+/// `503 Service Unavailable` right away.
+pub fn concurrency_limit(mut r: bxum.Router, limit: ConcurrencyLimit, routes: (mut bxum.Router) -> ()) {
+    r.layer_with(limit, concurrency_layer, routes)
+}
+
+priv fn concurrency_layer(l: ConcurrencyLimit, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response {
+    let before = l.running.fetch_add(1, .AcqRel)
+    defer { let _ = l.running.fetch_sub(1, .AcqRel) }
+    if before >= l.max { return bxum.Response.new(.ServiceUnavailable).with_header("retry-after", "1") }
+    next(mut req)
+}

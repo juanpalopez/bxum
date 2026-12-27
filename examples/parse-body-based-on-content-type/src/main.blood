@@ -1,0 +1,27 @@
+/// An extractor that reads JSON or a form, whichever the client says it sent.
+/// axum's example: parse-body-based-on-content-type
+///
+///     curl localhost:3000 -H 'content-type: application/json' -d '{"foo":"bar"}'
+///     curl localhost:3000 -d 'foo=bar'
+///     curl -i localhost:3000 -H 'content-type: text/plain' -d 'foo'
+namespace parse_body_based_on_content_type
+
+@derive(std.Json, bxum.Params)
+struct Payload { foo: str }
+
+struct JsonOrForm<T> { value: T }
+
+impl<T: std.Json + bxum.Params> bxum.FromRequest for JsonOrForm<T> {
+    fn from_request(mut req: bxum.Request) -> JsonOrForm<T> fails { bxum.Rejection } {
+        let kind = (req.headers.get("content-type") ?? "").clone()
+        if bxum.is_json_content_type(kind) { return JsonOrForm { value: req.extract<bxum.Json<T>>()?.value } }
+        if kind.starts_with("application/x-www-form-urlencoded") { return JsonOrForm { value: req.extract<bxum.Form<T>>()?.value } }
+        fail bxum.Rejection.with(bxum.StatusCode.UnsupportedMediaType)
+    }
+}
+
+pub fn app(mut r: bxum.Router) { r.post("/", { (payload: JsonOrForm<Payload>) -> str => "foo is ${payload.value.foo}" }) }
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

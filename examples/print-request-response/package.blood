@@ -1,0 +1,9 @@
+Package {
+    name: "print-request-response"
+    src: "src"
+    entry: "print_request_response.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

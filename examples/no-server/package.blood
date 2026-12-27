@@ -1,0 +1,8 @@
+Package {
+    name: "no-server"
+    src: "src"
+    entry: "no_server.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+    ]
+}

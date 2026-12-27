@@ -1,0 +1,28 @@
+/// Logs each request, and what a handler says about it.
+/// axum's example: tracing-aka-logging
+///
+///     BLOOD_LOG=debug blood run tracing.main
+///     curl localhost:3000
+///
+/// `BLOOD_LOG` sets the least level that is logged, for all or by target: `warn,bxum.request=info`.
+namespace tracing
+
+pub fn app(mut r: bxum.Router) needs { std.Log, std.sys.Clock } {
+    // One line for each response, with method, path, route, status and time taken. A `traceparent`
+    // header makes it part of the caller's trace.
+    bxum.layers.trace_http(mut r, bxum.layers.TraceOptions { success: .Info, log_headers: true }) { mut r =>
+        r.get0("/", { => {
+            std.Log.debug("about to say hello", [])
+            bxum.Html { text: "<h1>Hello, World!</h1>" }
+        } })
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let spec = log.Filter.Spec.from_env()
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Auto, min_level: .Trace }), log.Filter.By(spec) } {
+            bxum.server.serve(3000, { mut r => app(mut r) })?
+        }
+    }
+}

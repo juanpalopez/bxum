@@ -1,0 +1,9 @@
+Package {
+    name: "routes-close-together"
+    src: "src"
+    entry: "routes_close_together.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

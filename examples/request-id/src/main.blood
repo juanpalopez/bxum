@@ -1,0 +1,24 @@
+/// Gives each request an id, in the log and in the response.
+/// axum's example: request-id
+///
+///     curl -i localhost:3000
+///     curl -i localhost:3000 -H 'x-request-id: my-own'
+namespace request_id
+
+fn log_id(mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { std.Log } {
+    let id = req.headers.get("x-request-id") ?? ""
+    std.Log.info("request", [.Str("request_id", id), .Str("method", req.method.as_str()), .Str("uri", req.uri.path)])
+    next(mut req)
+}
+
+pub fn app(mut r: bxum.Router) needs { std.Log, std.sys.Random, std.sys.Clock } {
+    bxum.layers.request_id(mut r, bxum.layers.REQUEST_ID_HEADER) { mut r =>
+        r.layer(log_id) { mut r => r.get0("/", { => bxum.Html { text: "<h1>Hello, World!</h1>" } }) }
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+        bxum.server.serve(3000, { mut r => app(mut r) })?
+    }
+}

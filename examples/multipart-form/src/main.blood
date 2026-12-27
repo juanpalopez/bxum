@@ -1,0 +1,36 @@
+/// A form with files. The whole form is held in memory: see `stream-to-file` for big files.
+/// axum's example: multipart-form
+///
+/// Open http://localhost:3000, or
+///
+///     curl localhost:3000 -F file=@Cargo.toml -F file=@README.md
+namespace multipart_form
+
+const PAGE: str = """
+<!doctype html>
+<form action="/" method="post" enctype="multipart/form-data">
+  <label>Upload files: <input type="file" name="file" multiple></label>
+  <input type="submit" value="Upload">
+</form>
+"""
+
+fn describe(form: bxum.Multipart) -> str fails { bxum.Rejection } {
+    let out = ""
+    let at = bxum.MultipartCursor.new()
+    while form.read_field(mut at)? is .Some(field) {
+        out.push("`${field.name ?? ""}` (`${field.file_name ?? ""}`: `${field.content_type ?? ""}`) is ${field.bytes.len()} bytes\n")
+    }
+    out
+}
+
+pub fn app(mut r: bxum.Router) {
+    r.get0("/", { => bxum.Html { text: PAGE } })
+    // Bodies over 2 MB are refused where nothing else is said.
+    r.body_limit(250 * 1024 * 1024) { mut r =>
+        r.post("/", { (form: bxum.Multipart) -> Result<str, bxum.Rejection> => try describe(form) })
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

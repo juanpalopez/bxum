@@ -1,0 +1,14 @@
+namespace error_response
+
+priv fn get(path: str) -> str needs { std.sys.Net } {
+    let .Ok(res) = try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "every error becomes a 500 that says why" {
+    provide { std.sys.Net.Live } {
+        assert get("/") == "500 Something went wrong: it failed!"
+        assert get("/half/42") == "200 21"
+        assert get("/half/x").starts_with("500 Something went wrong: ")
+    }
+}

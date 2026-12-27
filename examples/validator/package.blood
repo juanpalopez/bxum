@@ -1,0 +1,9 @@
+Package {
+    name: "validator"
+    src: "src"
+    entry: "validator.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

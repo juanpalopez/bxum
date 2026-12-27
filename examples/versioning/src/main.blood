@@ -1,0 +1,36 @@
+/// Takes the version of an API from the path.
+/// axum's example: versioning
+///
+///     curl localhost:3000/v1/foo
+///     curl -i localhost:3000/v4/foo
+namespace versioning
+
+@derive(bxum.FromParam, Eq, Show)
+enum ApiVersion {
+    @bxum.FromParam(rename: "v1") V1,
+    @bxum.FromParam(rename: "v2") V2,
+    @bxum.FromParam(rename: "v3") V3,
+}
+
+/// The version of the route, whatever else its path captures.
+@derive(bxum.Params)
+struct Versioned { version: ApiVersion }
+
+/// Reads the version, and answers `404` for one there is not.
+impl bxum.FromRequest for ApiVersion {
+    fn from_request(mut req: bxum.Request) -> ApiVersion fails { bxum.Rejection } {
+        match try req.extract<bxum.Path<Versioned>>() {
+            .Ok(path) => path.value.version,
+            .Err(e) if e.kind is .InvalidPathParams => fail bxum.Rejection.with((bxum.StatusCode.NotFound, "unknown version")),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+pub fn app(mut r: bxum.Router) {
+    r.nest("/{version}") { mut r => r.get("/foo", { (version: ApiVersion) -> bxum.Html => bxum.Html { text: "received request with version $version" } }) }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

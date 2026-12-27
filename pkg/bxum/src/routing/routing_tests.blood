@@ -386,6 +386,51 @@ test "a successful CONNECT answer drops its body and framing headers" {
     }
 }
 
+test "a handler may send the head late" {
+    provide { std.sys.Net.Live } {
+        let ask = Request.new(.Get, "/other?x=1")
+        let res = oneshot(move ask, { mut r =>
+            r.map_response({ (mut res: Response) -> () => res.headers.append("x-layer", "1") }) { mut r =>
+                r.respond(MethodFilter.ANY, "/{*path}", { (uri: Uri, mut out: Wire) -> () =>
+                    if out.start(IntoResponse.into_response((StatusCode.BadGateway, uri.text()))) { let _ = out.write("!") }
+                    let _ = out.start(Response {})
+                })
+            }
+        })?
+        assert res.status == .BadGateway && res.text() == "/other?x=1!"
+        assert res.headers.get("x-layer") == .Some("1") && res.headers.get("content-type") is .Some
+        assert oneshot(Request.new(.Get, "/"), { mut r => r.respond(MethodFilter.GET, "/", { (_u: (), mut _out: Wire) -> () => () }) })?.status == .InternalServerError
+    }
+}
+
+priv fn tunnel_app(mut r: Router) needs { std.sys.Net } {
+    r.get0("/", { => "plain" })
+    r.nest("/in") { mut r =>
+        r.tunnel(
+            { (uri: Uri) -> Response => if uri.path.ends_with(":443") { Response {} } else { Response.new(.Forbidden) } },
+            { (_uri: Uri, mut wire: Wire) -> () =>
+                let echoed = wire.inbox().to_vec()
+                let _ = wire.write(echoed)
+            },
+        )
+    }
+}
+
+test "a tunnel takes CONNECT to a host, and nothing else" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot_with(Request.new(.Connect, "a.example:443"), b"bytes", { mut r => tunnel_app(mut r) })?
+        assert res.status == .Ok && res.text() == "bytes"
+        assert routing_ask(.Connect, "a.example:80", { mut r => tunnel_app(mut r) }) == "403 "
+        assert routing_ask(.Connect, "/", { mut r => tunnel_app(mut r) }).starts_with("405 ")
+        assert routing_ask(.Get, "/", { mut r => tunnel_app(mut r) }) == "200 plain"
+        let two: fn(mut Router) -> () = { mut r =>
+            r.tunnel({ (_u: ()) -> Response => Response {} }, { (_u: (), mut _w: Wire) -> () => () })
+            r.tunnel({ (_u: ()) -> Response => Response {} }, { (_u: (), mut _w: Wire) -> () => () })
+        }
+        assert (try RouteTable.build({ mut r => two(mut r) })) is .Err(.Overlap { .. })
+    }
+}
+
 test "a handler may return any response" {
     provide { std.sys.Net.Live } {
         let app: fn(mut Router) -> () = { mut r => r.post0("/things", { => (StatusCode.Created, "thing created") }) }

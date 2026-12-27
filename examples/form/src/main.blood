@@ -1,0 +1,32 @@
+/// A form, and what comes back when it is sent.
+/// axum's example: form
+///
+/// Open http://localhost:3000, or
+///
+///     curl localhost:3000 -d 'name=foo&email=bar@axum'
+namespace form
+
+const PAGE: str = """
+<!doctype html>
+<form action="/" method="post">
+  <label>Enter your name: <input type="text" name="name"></label>
+  <label>Enter your email: <input type="text" name="email"></label>
+  <input type="submit" value="Subscribe!">
+</form>
+"""
+
+@derive(bxum.Params)
+struct Input { name: str, email: str }
+
+/// Plain text, not HTML: what someone typed must not become a part of a page as it is. See the
+/// example `templates` for that.
+fn accept(input: bxum.Form<Input>) -> str { "email='${input.value.email}'\nname='${input.value.name}'\n" }
+
+pub fn app(mut r: bxum.Router) {
+    r.get0("/", { => bxum.Html { text: PAGE } })
+    r.post("/", accept)
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

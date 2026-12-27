@@ -1,0 +1,28 @@
+/// Keeps each route next to its handler: a function adds both.
+/// axum's example: routes-and-handlers-close-together
+///
+///     curl localhost:3000
+///     curl -X POST localhost:3000/foo
+namespace routes_close_together
+
+pub fn app(mut r: bxum.Router) {
+    root(mut r)
+    get_foo(mut r)
+    post_foo(mut r)
+}
+
+fn root(mut r: bxum.Router) {
+    r.get0("/", { => "Hello, World!" })
+}
+
+fn get_foo(mut r: bxum.Router) {
+    r.get0("/foo", { => "Hi from `GET /foo`" })
+}
+
+fn post_foo(mut r: bxum.Router) {
+    r.post0("/foo", { => "Hi from `POST /foo`" })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

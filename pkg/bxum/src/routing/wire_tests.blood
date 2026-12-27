@@ -1,0 +1,60 @@
+namespace bxum
+
+/// Reads to the end, and answers how much that was and whether all of it was `byte`.
+priv fn read_all_of(fd: std.os.Fd, byte: u8) -> (u64, bool) needs { std.sys.Net } fails { std.sys.IoError } {
+    let count: u64 = 0
+    let is_same = true
+    let piece = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut piece, 65_536)? > 0 {
+        for b in piece.view_of() { if b != byte { is_same = false } }
+        count += piece.len()
+        piece.clear()
+    }
+    (count, is_same)
+}
+
+test "a relay passes much both ways at once, and goes on when one side has ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (left, a) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move left)
+        let from_a = Wire.of_socket(move a, std.bytes.Bytes.new())
+        defer from_a.close()
+        let (right, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move right)
+        let from_b = Wire.of_socket(move b, std.bytes.Bytes.new())
+        defer from_b.close()
+        let size: u64 = 3_000_000
+        scope {
+            // Neither side reads before it has sent everything, so the relay has to hold back.
+            let one = fork {
+                let _ = try std.sys.Net.send(left, "l".repeat(size))
+                let _ = try std.sys.Net.shutdown_write(left)
+                assert (try read_all_of(left, 'r')) == .Ok((size + 1000, true))
+            }
+            let two = fork {
+                let _ = try std.sys.Net.send(right, "r".repeat(1000))
+                assert (try read_all_of(right, 'l')) == .Ok((size, true))
+                let _ = try std.sys.Net.send(right, "r".repeat(size))
+                let _ = try std.sys.Net.shutdown_write(right)
+            }
+            assert from_a.relay(mut from_b, std.time.seconds(20)) == (size, size + 1000)
+            one.join_ok()
+            two.join_ok()
+        }
+    }
+}
+
+test "a relay ends when nothing moves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (left, a) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move left)
+        let from_a = Wire.of_socket(move a, std.bytes.Bytes.new())
+        defer from_a.close()
+        let (right, b) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move right)
+        let from_b = Wire.of_socket(move b, std.bytes.Bytes.new())
+        defer from_b.close()
+        std.sys.Net.send(left, "hi")?
+        assert from_a.relay(mut from_b, std.time.millis(20)) == (2, 0)
+    }
+}

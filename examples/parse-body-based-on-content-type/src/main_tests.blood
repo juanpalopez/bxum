@@ -1,0 +1,15 @@
+namespace parse_body_based_on_content_type
+
+priv fn post(kind: str, body: str) -> str needs { std.sys.Net } {
+    let req = bxum.Request.new(.Post, "/").with_header("content-type", kind).with_body(body)
+    let .Ok(res) = try bxum.oneshot(move req, { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "the content type picks the reader" {
+    provide { std.sys.Net.Live } {
+        assert post("application/json", r#"{"foo":"bar"}"#) == "200 foo is bar"
+        assert post("application/x-www-form-urlencoded", "foo=bar") == "200 foo is bar"
+        assert post("text/plain", "foo=bar") == "415 "
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "unix-domain-socket"
+    src: "src"
+    entry: "unix_domain_socket.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

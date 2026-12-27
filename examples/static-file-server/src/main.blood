@@ -1,0 +1,66 @@
+/// Ways to serve the files of a directory.
+/// axum's example: static-file-server
+///
+/// Run it from the root of the repository, where `ASSETS` is found:
+///
+///     curl -i localhost:3000/plain/assets/script.js
+///     curl -i localhost:3000/spa/assets/missing.js     # index.html, with a 404
+///     curl -i localhost:3000/root/script.js
+///     curl -i localhost:3000/handler/missing.js        # "Not found"
+///     curl -i localhost:3000/called/script.js
+///     curl -i localhost:3000/file
+namespace static_file_server
+
+const ASSETS: str = "examples/static-file-server/assets"
+
+/// The directory's files under a path.
+fn plain(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
+    bxum.layers.serve_dir(mut r, "/assets", dir)
+    // As many as you like.
+    bxum.layers.serve_dir(mut r, "/more-assets", dir)
+}
+
+fn index_page(dir: str, req: bxum.Request) -> bxum.Response needs { std.sys.Fs } {
+    let res = bxum.layers.file_response("$dir/index.html", req)
+    // The page is there, but the path is not: the app in the browser takes it from here.
+    if res.status is .Ok { res.status = .NotFound }
+    res
+}
+
+/// `index.html` for every path without a file, as an app that routes in the browser wants.
+fn single_page_app(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
+    r.get0("/foo", { => "Hi from /foo" })
+    r.get2("/assets/{*path}", { (path: bxum.Path<str>, req: bxum.Request) -> bxum.Response =>
+        let res = bxum.layers.dir_response(dir, path.value, req)
+        if res.status is .NotFound { index_page(dir, req) } else { res }
+    })
+    r.fallback({ (req: bxum.Request) -> bxum.Response => index_page(dir, req) })
+}
+
+/// The files next to the routes, not under a path of their own.
+fn from_the_root(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
+    r.get0("/foo", { => "Hi from /foo" })
+    r.fallback({ (req: bxum.Request) -> bxum.Response => bxum.layers.dir_response(dir, req.uri.path, req) })
+}
+
+/// The same with an answer of the app's own for what is not there.
+fn with_a_handler(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
+    r.get0("/foo", { => "Hi from /foo" })
+    r.fallback({ (req: bxum.Request) -> bxum.Response =>
+        let res = bxum.layers.dir_response(dir, req.uri.path, req)
+        if res.status is .NotFound { bxum.IntoResponse.into_response((bxum.StatusCode.NotFound, "Not found")) } else { res }
+    })
+}
+
+pub fn app(mut r: bxum.Router, dir: str) needs { std.sys.Fs } {
+    r.nest("/plain") { mut r => plain(mut r, dir) }
+    r.nest("/spa") { mut r => single_page_app(mut r, dir) }
+    r.nest("/root") { mut r => from_the_root(mut r, dir) }
+    r.nest("/handler") { mut r => with_a_handler(mut r, dir) }
+    // One file.
+    bxum.layers.serve_file(mut r, "/file", "$dir/index.html")
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r, ASSETS) })? }
+}

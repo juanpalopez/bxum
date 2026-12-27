@@ -1,0 +1,31 @@
+namespace bxum.layers
+
+priv fn limited_app(mut r: bxum.Router, limit: ConcurrencyLimit) needs { std.tasks.Tasks } {
+    timeout(mut r, std.time.millis(50)) { mut r =>
+        r.get0("/fast", { => "done" })
+        r.get0("/slow", { => { let _ = try std.tasks.sleep(std.time.seconds(20)); "done" } })
+    }
+    concurrency_limit(mut r, limit) { mut r => r.get0("/limited", { => "in" }) }
+}
+
+priv fn limited_ask(path: str, max: u64) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let limit = ConcurrencyLimit.new(max)
+    match try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => limited_app(mut r, limit) }) {
+        .Ok(res) => "${res.status.as_u16()} ${res.text()} ${limit.running.load(.Acquire)}",
+        .Err(_) => "no route",
+    }
+}
+
+test "limits: a handler that takes too long is ended" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        assert limited_ask("/fast", 1) == "200 done 0"
+        assert limited_ask("/slow", 1) == "408  0"
+    }
+}
+
+test "limits: what is over the limit is turned away" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks } {
+        assert limited_ask("/limited", 1) == "200 in 0"
+        assert limited_ask("/limited", 0) == "503  0"
+    }
+}

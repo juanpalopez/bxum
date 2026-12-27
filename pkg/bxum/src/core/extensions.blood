@@ -1,4 +1,4 @@
-/// Values a middleware hands to the handlers behind it.
+/// Values a middleware hands to the handlers behind it, and back in a response.
 namespace bxum
 
 /// A type that can travel in [[Extensions]]: `@derive(bind.Pack)` plus a name of its own.

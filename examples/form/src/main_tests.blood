@@ -1,0 +1,13 @@
+namespace form
+
+test "the page shows the form, and the form is read" {
+    provide { std.sys.Net.Live } {
+        let page = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r) })?
+        assert page.text().contains("<input type=\"submit\" value=\"Subscribe!\">")
+        let sent = bxum.Request.new(.Post, "/").with_header("content-type", "application/x-www-form-urlencoded").with_body("name=foo&email=bar%40axum")
+        let res = bxum.oneshot(move sent, { mut r => app(mut r) })?
+        assert res.status == .Ok && res.text() == "email='bar@axum'\nname='foo'\n"
+        let short = bxum.Request.new(.Post, "/").with_header("content-type", "application/x-www-form-urlencoded").with_body("name=foo")
+        assert bxum.oneshot(move short, { mut r => app(mut r) })?.status == .UnprocessableEntity
+    }
+}

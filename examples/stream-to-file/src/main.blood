@@ -1,0 +1,75 @@
+/// Uploads that go to disk as they arrive, whatever their size.
+/// axum's example: stream-to-file
+///
+/// Open http://localhost:3000, or
+///
+///     curl localhost:3000 -F file=@big.iso
+///     curl localhost:3000/file/big.iso --data-binary @big.iso
+///
+/// The files land in `uploads`, in the directory the server runs in.
+namespace stream_to_file
+
+const PAGE: str = """
+<!doctype html>
+<form action="/" method="post" enctype="multipart/form-data">
+  <label>Upload files: <input type="file" name="file" multiple></label>
+  <input type="submit" value="Upload">
+</form>
+"""
+
+/// Where to write `name`: a path in `dir`, or a rejection when the client tries to leave it.
+fn target_path(dir: str, name: str) -> str fails { bxum.Rejection } {
+    let is_plain = !name.is_empty() && !name.starts_with(".") && !name.contains("/") && !name.contains("\\") && !name.contains("\0")
+    if !is_plain { fail bxum.Rejection.with((bxum.StatusCode.BadRequest, "Invalid path")) }
+    "$dir/$name"
+}
+
+fn io_failed(e: std.sys.IoError) -> bxum.Rejection {
+    bxum.Rejection.with((bxum.StatusCode.InternalServerError, "could not write the file: ${e.kind}"))
+}
+
+fn create(path: str) -> std.os.Fd needs { std.sys.Fs } fails { bxum.Rejection } {
+    match try std.sys.Fs.open(path, .Truncate) { .Ok(fd) => fd, .Err(e) => fail io_failed(e) }
+}
+
+fn save_form(dir: str, mut form: bxum.MultipartStream) -> bxum.Redirect needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { bxum.Rejection } {
+    while form.next_part()? is .Some(part) {
+        let .Some(name) = part.file_name else { continue }
+        let path = target_path(dir, name)?
+        let fd = create(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        errdefer { let _ = try std.sys.Fs.remove(path) }
+        let _ = try { form.copy_to(fd)? } catch { std.sys.IoError { kind, path: at } => fail io_failed(std.sys.IoError { kind, path: at }), _ => ? }
+    }
+    bxum.Redirect.to("/")
+}
+
+fn save_body(dir: str, name: str, mut body: bxum.BodyStream) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Poll } fails { bxum.Rejection } {
+    let path = target_path(dir, name)?
+    let fd = create(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // An upload that breaks off leaves no half a file.
+    errdefer { let _ = try std.sys.Fs.remove(path) }
+    let count = try { body.copy_to(fd)? } catch { std.sys.IoError { kind, path: at } => fail io_failed(std.sys.IoError { kind, path: at }), _ => ? }
+    "$count bytes\n"
+}
+
+pub fn app(mut r: bxum.Router, dir: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    r.get0("/", { => bxum.Html { text: PAGE } })
+    r.body_limit(100_000_000_000) { mut r =>
+        r.receive_multipart(bxum.MethodFilter.POST, "/", { (_u: (), mut form: bxum.MultipartStream) -> Result<bxum.Redirect, bxum.Rejection> =>
+            try save_form(dir, mut form)
+        })
+        r.receive(bxum.MethodFilter.POST, "/file/{name}", { (name: bxum.Path<str>, mut body: bxum.BodyStream) -> Result<str, bxum.Rejection> =>
+            try save_body(dir, name.value, mut body)
+        })
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It may be there already.
+        let _ = try std.sys.Fs.create_dir("uploads")
+        bxum.server.serve(3000, { mut r => app(mut r, "uploads") })?
+    }
+}

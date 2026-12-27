@@ -1,0 +1,14 @@
+/// One answer for every path that has no route.
+/// axum's example: global-404-handler
+///
+///     curl -i localhost:3000/nowhere
+namespace global_404_handler
+
+pub fn app(mut r: bxum.Router) {
+    r.get0("/", { => bxum.Html { text: "<h1>Hello, World!</h1>" } })
+    r.fallback0({ => (bxum.StatusCode.NotFound, "nothing to see here") })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

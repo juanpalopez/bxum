@@ -1,0 +1,42 @@
+/// A `Path` extractor whose rejection is JSON that says which part of the path is wrong.
+/// axum's example: customize-path-rejection
+///
+///     curl -i localhost:3000/users/1/teams/2
+///     curl -i localhost:3000/users/foo/teams/2
+namespace customize_path_rejection
+
+@derive(bxum.Params, std.Json)
+struct Params { user_id: u32, team_id: u32 }
+
+@derive(std.Json)
+struct PathError { message: str, @std.Json(omit_empty: true) location: str = "" }
+
+/// As `bxum.Path`, with an answer of its own.
+struct ApiPath<T> { value: T }
+
+impl<T: bxum.Params> bxum.FromRequest for ApiPath<T> {
+    fn from_request(mut req: bxum.Request) -> ApiPath<T> fails { bxum.Rejection } {
+        // Fails when the path is not UTF-8, or when the route has no captures, which is the app's fault.
+        let params = match try bxum.decode_path_params(req, "") {
+            .Ok(p) => p,
+            .Err(e) => fail bxum.Rejection.with((e.status(), bxum.Json { value: PathError { message: e.message.clone() } })),
+        }
+        match try T.from_params(params) {
+            .Ok(value) => ApiPath { value },
+            .Err(e) => {
+                let error = PathError { message: bxum.path_message(e), location: e.name.clone() }
+                fail bxum.Rejection.with((bxum.StatusCode.BadRequest, bxum.Json { value: error }))
+            },
+        }
+    }
+}
+
+pub fn app(mut r: bxum.Router) {
+    r.get("/users/{user_id}/teams/{team_id}", { (p: ApiPath<Params>) -> bxum.Json<Params> =>
+        bxum.Json { value: Params { user_id: p.value.user_id, team_id: p.value.team_id } }
+    })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

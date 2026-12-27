@@ -1,0 +1,14 @@
+namespace versioning
+
+priv fn get(path: str) -> str needs { std.sys.Net } {
+    let .Ok(res) = try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "only the versions there are" {
+    provide { std.sys.Net.Live } {
+        assert get("/v1/foo") == "200 received request with version ApiVersion.V1"
+        assert get("/v3/foo") == "200 received request with version ApiVersion.V3"
+        assert get("/v4/foo") == "404 unknown version"
+    }
+}

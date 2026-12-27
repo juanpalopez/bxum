@@ -10,7 +10,22 @@ pub linear struct Wire {
     priv sent: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Whether [[Wire.write]] frames what it sends as HTTP/1.1 chunks.
     priv is_chunked: bool = false,
+    /// Whether [[Wire.write]] drops what it gets, as the response has no body.
+    priv is_mute: bool = false,
     priv is_broken: bool = false,
+    /// What [[Wire.start]] still has to send.
+    priv late: Option<LateHead> = .None,
+    /// The head that a wire in memory was started with.
+    priv started: Option<Response> = .None,
+}
+
+/// What a server has ready of a head that the handler sends itself, with [[Wire.start]].
+pub struct LateHead {
+    pub version: Version,
+    /// The fields that middleware and the server add, and the empty line after them.
+    pub fields: Vec<u8>,
+    /// Whether a HEAD request asked, so that no body follows.
+    pub is_head: bool,
 }
 
 /// A wire that holds nothing, to stand in for one that is somewhere else.
@@ -49,7 +64,7 @@ pub fn Wire.send_raw(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
 /// Sends `bytes` as part of a response body, framed as the head promised.
 pub fn Wire.write(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
     // An empty chunk would end the body.
-    if bytes.is_empty() { return !w.is_broken }
+    if bytes.is_empty() || w.is_mute { return !w.is_broken }
     if !w.is_chunked { return w.send_raw(bytes) }
     let framed = std.bytes.Bytes.with_capacity(bytes.len() + 20)
     framed.push_str(std.text.fmt_hex_u64(bytes.len(), 1))
@@ -57,6 +72,54 @@ pub fn Wire.write(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
     framed.push_bytes(bytes)
     framed.push_str("\r\n")
     w.send_raw(framed.view_of())
+}
+
+/// For a server: has the handler send the head.
+pub fn Wire.expect_start(mut w: Wire, move head: LateHead) { w.late = .Some(head) }
+
+/// Whether the head is still to be sent.
+pub fn Wire.is_expecting_start(w: Wire) -> bool { w.late is .Some }
+
+/// The head that a wire in memory was started with.
+priv fn take_started(mut w: Wire) -> Option<Response> { std.mem.take(mut w.started) }
+
+/// Sends the head of the response, in a [[Router.respond]] handler, and its body if that is in
+/// memory; [[Wire.write]] sends more of it. Fields that frame the message are left to the server, so
+/// a head that came from another server can be passed on as it is. Only the first call counts.
+/// Returns whether the peer still takes data.
+pub fn Wire.start(mut w: Wire, move res: Response) -> bool needs { std.sys.Net } {
+    let .Some(late) = std.mem.take(mut w.late) else { return !w.is_broken }
+    if res.headers.is_refused() || res.status.as_u16() < 200 { res = Response.new(.InternalServerError) }
+    let Response { status, headers, body, .. } = move res
+    let has_no_body = late.is_head || status is .NoContent | .NotModified
+    let out = std.bytes.Bytes.new()
+    out.push_str(if late.version is .Http10 { "HTTP/1.0 " } else { "HTTP/1.1 " })
+    out.push_u64(status.as_u16().to_u64())
+    out.push_byte(' ')
+    out.push_str(status.reason())
+    out.push_str("\r\n")
+    let kept = HeaderMap.new()
+    for f in headers.fields() {
+        if f.name == "transfer-encoding" || f.name == "connection" || f.name == "keep-alive" || f.name == "date" { continue }
+        // Of a HEAD's answer it says how long the body would be.
+        if f.name == "content-length" && !late.is_head { continue }
+        kept.append(f.name, f.value)
+        out.push_str(f.name)
+        out.push_str(": ")
+        out.push_str(f.value)
+        out.push_str("\r\n")
+    }
+    w.is_mute = has_no_body
+    if w.fd is .None {
+        w.started = .Some(Response { status, headers: kept })
+    } else {
+        w.is_chunked = !has_no_body && late.version is .Http11
+        if w.is_chunked { out.push_str("transfer-encoding: chunked\r\n") }
+        out.push_bytes(late.fields)
+        let _ = w.send_raw(out.view_of())
+    }
+    if move body is .Bytes { bytes } { return w.write(bytes) }
+    !w.is_broken
 }
 
 /// Frames what [[Wire.write]] sends as HTTP/1.1 chunks from here on.
@@ -175,4 +238,78 @@ pub fn Wire.set_blocking(w: Wire, on: bool) -> bool needs { std.sys.Net } {
 /// Tells the peer that nothing more comes.
 pub fn Wire.end_writes(w: Wire) needs { std.sys.Net } {
     if w.fd is .Some(fd) { let _ = try std.sys.Net.shutdown_write(fd) }
+}
+
+/// One direction of [[Wire.relay]].
+priv struct Lane { count: u64 = 0, is_done: bool = false, waits_to_send: bool = false }
+
+/// Moves what has arrived at `from` on to `to`, until neither side can go on without waiting.
+/// `false` when `to` is broken.
+priv fn move_on(mut from: Wire, mut to: Wire, mut lane: Lane) -> bool needs { std.sys.Net } {
+    lane.waits_to_send = false
+    while !lane.is_done {
+        if from.inbox.is_empty() {
+            match from.try_fill(65_536) {
+                .Bytes => {},
+                .Blocked => return true,
+                .Closed => {
+                    to.end_writes()
+                    lane.is_done = true
+                },
+            }
+            continue
+        }
+        match to.try_send2(from.inbox(), []) {
+            .Bytes { count } => {
+                from.consume(count)
+                lane.count += count
+            },
+            .Blocked => {
+                lane.waits_to_send = true
+                return true
+            },
+            .Closed => return false,
+        }
+    }
+    true
+}
+
+/// What a relay waits for on a socket that `incoming` reads and `outgoing` writes to.
+priv fn relay_interest(incoming: Lane, outgoing: Lane) -> std.sys.Interest {
+    let wanted = std.sys.Interest.empty()
+    if !incoming.is_done && !incoming.waits_to_send { wanted = wanted.with(.Readable) }
+    if outgoing.waits_to_send { wanted = wanted.with(.Writable) }
+    wanted
+}
+
+/// Passes bytes between `a` and `b` in both directions, as a tunnel does, until both sides have
+/// ended, one breaks, or nothing moves for `idle`. One side may end while the other goes on.
+/// Answers how many bytes went from `a` to `b`, and from `b` to `a`. Close both wires after it.
+pub fn Wire.relay(mut a: Wire, mut b: Wire, idle: std.time.Duration) -> (u64, u64) needs { std.sys.Net, std.sys.Poll } {
+    let forth = Lane {}
+    let back = Lane {}
+    if a.set_blocking(false) && b.set_blocking(false) {
+        while move_on(mut a, mut b, mut forth) && move_on(mut b, mut a, mut back) {
+            if forth.is_done && back.is_done { break }
+            if !wait_for_either(a, relay_interest(forth, back), b, relay_interest(back, forth), deadline_after(std.num.max(idle.ns, 0).to_u64())) { break }
+        }
+    }
+    (forth.count, back.count)
+}
+
+priv fn wait_for_either(a: Wire, wanted_a: std.sys.Interest, b: Wire, wanted_b: std.sys.Interest, deadline: u64) -> bool needs { std.sys.Poll } {
+    let .Some(fd_a) = a.fd else { return false }
+    let .Some(fd_b) = b.fd else { return false }
+    let s = std.sync.IoSlot.new()
+    let is_ready = try {
+        let sources: Vec<std.sync.WaitSource> = []
+        if !wanted_a.is_empty() { sources.push(s.io(fd_a.borrow(), wanted_a)?) }
+        if !wanted_b.is_empty() { sources.push(s.io(fd_b.borrow(), wanted_b)?) }
+        std.sync.wait_any(mut s, sources, .Some(deadline))? is .Some
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled {} => false,
+    }
+    let _ = try std.sync.IoSlot.close(move s)
+    is_ready
 }

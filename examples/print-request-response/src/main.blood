@@ -1,0 +1,27 @@
+/// A middleware that prints the bodies of requests and responses.
+/// axum's example: print-request-response
+///
+///     curl localhost:3000 -d '{"foo":"bar"}'
+namespace print_request_response
+
+fn show(direction: str, body: [u8]) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$direction body = ${std.text.from_utf8_lossy(body)}\n")
+}
+
+fn print_both(mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { std.sys.Stdio } {
+    let body = match try req.take_body() { .Ok(b) => b, .Err(e) => return bxum.IntoResponse.into_response(e) }
+    show("request", body)
+    req.body = .Ready { bytes: body }
+    let res = next(mut req)
+    // Files and streams are not in memory, and are left alone.
+    if res.body is .Bytes { bytes } { show("response", bytes) }
+    res
+}
+
+pub fn app(mut r: bxum.Router) needs { std.sys.Stdio } {
+    r.layer(print_both) { mut r => r.post0("/", { => "Hello, World!" }) }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "cors"
+    src: "src"
+    entry: "cors.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "bxum.layers", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
+}

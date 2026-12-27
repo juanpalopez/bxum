@@ -1,0 +1,18 @@
+/// Answers a request without a server or a socket: the app is only a function. Suits a program that
+/// gets its requests some other way, such as a worker in WebAssembly or a server of another make.
+/// axum's examples: simple-router-wasm, serve-with-hyper
+///
+///     blood run no_server.main
+namespace no_server
+
+pub fn app(mut r: bxum.Router) { r.get0("/api", { => bxum.Html { text: "<h1>Hello, World!</h1>" } }) }
+
+pub fn main() fails { bxum.RouteError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        // Learned once; each request then takes `find` and `answer`.
+        let table = bxum.RouteTable.build({ mut r => app(mut r) })?
+        let req = bxum.Request.new(.Get, "/api")
+        let res = table.find(req.method, req.uri.path).answer(mut req, { mut r => app(mut r) })
+        std.sys.Stdio.write_out("${res.status.as_u16()} ${res.text()}\n")?
+    }
+}

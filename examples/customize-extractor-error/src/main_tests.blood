@@ -1,0 +1,21 @@
+namespace customize_extractor_error
+
+priv fn post(path: str, body: str) -> str needs { std.sys.Net } {
+    let req = bxum.Request.new(.Post, path).with_header("content-type", "application/json").with_body(body)
+    let .Ok(res) = try bxum.oneshot(move req, { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "each way keeps the status and changes the body" {
+    provide { std.sys.Net.Live } {
+        for path in ["/with-rejection", "/custom-extractor"] { assert post(path, r#"{"name":"ann"}"#) == "200 ann" }
+        assert post("/derived", r#"{"name":"ann"}"#) == "200 POST ann"
+        let missing = "missing field `name` at line 1 column 2"
+        assert post("/with-rejection", "{}").starts_with(r#"422 {"message":""#)
+        assert post("/with-rejection", "{}").ends_with(r#""origin":"with_rejection"}"#)
+        assert post("/custom-extractor", "{").starts_with("400 ")
+        assert post("/custom-extractor", "{").ends_with(r#""origin":"custom_extractor","path":"/custom-extractor"}"#)
+        assert post("/derived", "{}").contains(r#""origin":"derived""#)
+        assert post("/derived", "{}").contains(missing)
+    }
+}

@@ -248,7 +248,7 @@ priv fn Conn.respond(
     let closes = !keep_alive || hub.draining.load(.Acquire) || says_close(res.headers) || (is_connect && res.status.is_success())
     let end: ConnEnd = if is_unread { .Linger } else if closes { .Close } else { .KeepAlive }
     if res.body is .Stream && route.kind is .Turns { return c.open_talk(move res, route, mut req, version, hub, mut date, app) }
-    if res.body is .Stream && !is_head { return c.run_stream(move res, route, mut req, version, end, hub, mut date, app) }
+    if res.body is .Stream && (!is_head || route.kind is .Responds) { return c.run_stream(move res, route, mut req, version, end, hub, mut date, app) }
     c.queue(move res, version, is_head, end, mut date)
     .Go
 }
@@ -262,7 +262,7 @@ priv fn says_close(headers: bxum.HeaderMap) -> bool {
 /// Makes `res` what the connection sends next.
 priv fn Conn.queue(mut c: Conn, move res: bxum.Response, version: bxum.Version, is_head: bool, end: ConnEnd, mut date: DateClock)
     needs { std.sys.Fs, std.sys.Clock } {
-    let bxum.Response { status, headers, body } = move res
+    let bxum.Response { status, headers, body, .. } = move res
     let has_no_body = is_head || is_bodyless(status)
     let length: Option<u64> = .Some(0)
     match move body {
@@ -410,14 +410,25 @@ priv fn Conn.run_stream(
         c.queue(move busy, version, false, end, mut date)
         return .Go
     }
-    let framing: ResponseFraming = if res.status is .SwitchingProtocols { .Raw } else if version is .Http11 { .Chunked } else { .UntilClose }
+    let is_tunnel = req.method is .Connect && res.status.is_success()
+    let framing: ResponseFraming = if res.status is .SwitchingProtocols || is_tunnel { .Raw } else if version is .Http11 { .Chunked } else { .UntilClose }
     date.tick()
     c.out.clear()
-    write_head(mut c.out, version, res.status, res.headers, framing, !(end is .KeepAlive) || framing is .UntilClose, date.text)
-    if !c.wire.set_blocking(true) || !c.wire.send_raw(c.out.view_of()) { return .Close }
+    let head_framing = if route.kind is .Responds { ResponseFraming.NoBody { length: .None } } else { framing }
+    write_head(mut c.out, version, res.status, res.headers, head_framing, !(end is .KeepAlive) || framing is .UntilClose, date.text)
+    let sends_head = route.kind is .Responds
+    if !c.wire.set_blocking(true) || (!sends_head && !c.wire.send_raw(c.out.view_of())) { return .Close }
     let wire = std.mem.replace(mut c.wire, bxum.Wire.new())
-    if framing is .Chunked { wire.start_chunks() }
+    if sends_head {
+        // All but the status line, which the handler decides on, like the framing.
+        let head = c.out.view_of()
+        let fields = head[std.bytes.find_byte(head, 0, head.len(), '\n') + 1..].to_vec()
+        wire.expect_start(bxum.LateHead { version, fields, is_head: req.method is .Head })
+    } else if framing is .Chunked {
+        wire.start_chunks()
+    }
     wire = route.stream(mut req, move wire, app)
+    if wire.is_expecting_start() { let _ = wire.start(bxum.Response.new(.InternalServerError)) }
     wire.finish_chunks()
     let is_open = !wire.is_broken()
     std.mem.replace(mut c.wire, move wire).forget()

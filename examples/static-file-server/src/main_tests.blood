@@ -1,0 +1,14 @@
+namespace static_file_server
+
+priv fn status(path: str) -> u16 needs { std.sys.Host } {
+    match try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => app(mut r, ASSETS) }) { .Ok(res) => res.status.as_u16(), .Err(_) => 0 }
+}
+
+test "every way finds the files, and answers its own way what is not there" {
+    provide { std.sys.Host } {
+        for path in ["/plain/assets/script.js", "/spa/assets/script.js", "/root/script.js", "/handler/script.js", "/file", "/spa/foo"] { assert status(path) == 200 }
+        for path in ["/plain/assets/no", "/spa/assets/no", "/spa/elsewhere", "/root/no", "/handler/no", "/handler/../main.blood"] { assert status(path) == 404 }
+        let page = bxum.oneshot(bxum.Request.new(.Get, "/spa/elsewhere"), { mut r => app(mut r, ASSETS) })?
+        assert page.body is .File { .. }
+    }
+}

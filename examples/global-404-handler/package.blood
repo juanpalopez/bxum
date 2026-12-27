@@ -1,0 +1,9 @@
+Package {
+    name: "global-404-handler"
+    src: "src"
+    entry: "global_404_handler.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

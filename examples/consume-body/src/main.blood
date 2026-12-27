@@ -1,0 +1,34 @@
+/// Reads a request's body in a middleware, and again in the handler behind it.
+/// axum's example: consume-body-in-extractor-or-middleware
+///
+///     curl -X POST localhost:3000 -d 'some text'
+namespace consume_body
+
+fn look_at(who: str, body: [u8]) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("$who saw ${body.len()} bytes: ${std.text.from_utf8_lossy(body)}\n")
+}
+
+/// The body is read once: whoever takes it puts it back for the next.
+fn print_body(mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { std.sys.Stdio } {
+    let body = match try req.take_body() { .Ok(b) => b, .Err(e) => return bxum.IntoResponse.into_response(e) }
+    look_at("the middleware", body)
+    req.body = .Ready { bytes: body }
+    next(mut req)
+}
+
+/// An extractor that wants the whole body. Those that want only the head can come before it.
+struct PrintedBody { bytes: Vec<u8> }
+
+impl bxum.FromRequest for PrintedBody {
+    fn from_request(mut req: bxum.Request) -> PrintedBody fails { bxum.Rejection } { PrintedBody { bytes: req.take_body()? } }
+}
+
+pub fn app(mut r: bxum.Router) needs { std.sys.Stdio } {
+    r.layer(print_body, { mut r =>
+        r.post("/", { (body: PrintedBody) -> () => look_at("the handler", body.bytes) })
+    })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

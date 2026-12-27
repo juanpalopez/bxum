@@ -52,8 +52,8 @@ impl FromRequest for ConnectInfo {
 /// A value a middleware put in [[Request.extensions]]. A missing one is a `500`: the app forgot
 /// the middleware.
 ///
-/// Unlike axum's, it is not a response part: a [[Response]] has no extensions to put it in, and
-/// middleware hands values on through the request alone.
+/// As a part of a response it goes the other way: into [[Response.extensions]], for the middleware
+/// around the handler.
 pub struct Extension<T: ExtensionKey + bind.Pack> { pub value: T }
 
 impl<T: ExtensionKey + bind.Pack> FromRequest for Extension<T> {
@@ -69,6 +69,10 @@ impl<T: ExtensionKey + bind.Pack> FromRequest for Extension<T> {
             },
         }
     }
+}
+
+impl<T: ExtensionKey + bind.Pack> IntoResponseParts for Extension<T> {
+    fn apply(move x: Extension<T>, mut r: Response) { r.extensions.insert(x.value) }
 }
 
 /// The host the client asked for, from the first of `Forwarded` (its `host`), `X-Forwarded-Host`

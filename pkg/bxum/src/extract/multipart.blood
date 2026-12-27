@@ -17,7 +17,7 @@ pub struct MultipartLimits {
 ///
 ///     r.post("/upload", { (form: bxum.Multipart) -> Result<str, bxum.Rejection> =>
 ///         let names = ""
-///         let at = bxum.MultipartCursor {}
+///         let at = bxum.MultipartCursor.new()
 ///         while form.read_field(mut at)? is .Some(field) { names.push("${field.name ?? "-"} ") }
 ///         .Ok(names)
 ///     })
@@ -41,6 +41,9 @@ pub struct MultipartCursor {
     priv is_done: bool = false,
     priv parts: u64 = 0,
 }
+
+/// The start of a body.
+pub fn MultipartCursor.new() -> MultipartCursor { MultipartCursor {} }
 
 /// One part of a multipart body.
 pub struct Field {

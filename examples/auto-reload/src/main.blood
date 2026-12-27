@@ -1,0 +1,21 @@
+/// A server that goes on with a socket someone else opened, so that a restart refuses no one.
+/// axum's example: auto-reload
+///
+/// With systemfd and watchexec, which open port 3000 and restart the program when a file changes:
+///
+///     systemfd --no-pid -s 3000 -- watchexec -r -e blood -- blood run auto_reload.main
+///
+/// A systemd socket unit works the same way. Run by itself, the program opens the port as usual.
+namespace auto_reload
+
+pub fn app(mut r: bxum.Router) { r.get0("/", { => bxum.Html { text: "<h1>Hello, World!</h1>" } }) }
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = match bxum.server.listen_inherited() {
+            .Some(l) => l,
+            .None => bxum.server.listen(std.sys.SocketAddr.localhost(3000))?,
+        }
+        bxum.server.serve_with(move listener, bxum.server.ServeConfig {}, { mut r => app(mut r) })?
+    }
+}

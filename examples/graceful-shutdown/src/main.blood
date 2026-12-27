@@ -1,0 +1,24 @@
+/// Stops on Ctrl-C or SIGTERM once running requests are answered, and gives none more than 10 seconds.
+/// axum's example: graceful-shutdown
+///
+///     curl -i localhost:3000/slow      # then press Ctrl-C in the server: this one still finishes
+///     curl -i localhost:3000/forever   # 408 after 10 seconds
+namespace graceful_shutdown
+
+pub fn app(mut r: bxum.Router, limit: std.time.Duration) needs { std.Log, std.sys.Clock, std.tasks.Tasks } {
+    bxum.layers.trace_http(mut r, bxum.layers.TraceOptions {}) { mut r =>
+        // Without this, a request that never ends would hold up the shutdown.
+        bxum.layers.timeout(mut r, limit) { mut r =>
+            r.get0("/slow", { => { let _ = try std.tasks.sleep(std.time.seconds(5)) } })
+            r.get0("/forever", { => { let _ = try std.tasks.sleep(std.time.seconds(1_000_000)) } })
+        }
+    }
+}
+
+/// `serve` stops on both signals by itself. Where something else should stop the server, see
+/// `bxum.server.serve_until`.
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+        bxum.server.serve(3000, { mut r => app(mut r, std.time.seconds(10)) })?
+    }
+}

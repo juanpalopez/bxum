@@ -1,0 +1,11 @@
+Package {
+    name: "graceful-shutdown"
+    src: "src"
+    entry: "graceful_shutdown.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+        Dep { name: "bxum.layers", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "log", source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }
+    ]
+}

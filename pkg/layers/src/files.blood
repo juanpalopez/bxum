@@ -243,9 +243,24 @@ pub fn serve_file(mut r: bxum.Router, path: str, file: str) needs { std.sys.Fs }
 pub fn serve_dir(mut r: bxum.Router, prefix: str, dir: str) needs { std.sys.Fs } {
     let base = if prefix.ends_with("/") { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
     let methods = bxum.MethodFilter.GET.or(bxum.MethodFilter.HEAD)
-    r.on(methods, "${base}/{*path}", { (req: bxum.Request) -> bxum.Response => dir_answer(dir, req) })
-    r.on(methods, "${base}/", { (req: bxum.Request) -> bxum.Response => dir_answer(dir, req) })
+    r.on(methods, "${base}/{*path}", { (req: bxum.Request) -> bxum.Response => dir_answer(dir, captured_path(req), req) })
+    r.on(methods, "${base}/", { (req: bxum.Request) -> bxum.Response => dir_answer(dir, "", req) })
     if !base.is_empty() { r.on(methods, base, { (req: bxum.Request) -> bxum.Response => slash_redirect(req) }) }
+}
+
+/// What [[serve_dir]] answers for `path`, percent-encoded and relative to `dir`: for a handler that
+/// does something else with a missing file, or a fallback that serves files at the root:
+///
+///     r.fallback({ (req: bxum.Request) -> bxum.Response => bxum.layers.dir_response("www", req.uri.path, req) })
+pub fn dir_response(dir: str, path: str, req: bxum.Request) -> bxum.Response needs { std.sys.Fs } {
+    if !(req.method is .Get | .Head) { return bxum.Response.new(.MethodNotAllowed).with_header("allow", "GET,HEAD") }
+    dir_answer(dir, if path.starts_with("/") { path[1..].clone() } else { path.clone() }, req)
+}
+
+/// The captured rest of a [[serve_dir]] path.
+priv fn captured_path(req: bxum.Request) -> str {
+    for p in req.path_params() { if p.name == "path" { return p.value.clone() } }
+    ""
 }
 
 /// A temporary redirect to the request's own path with a slash added, query kept.
@@ -255,9 +270,7 @@ priv fn slash_redirect(req: bxum.Request) -> bxum.Response {
     bxum.Redirect.temporary(target).into_response()
 }
 
-priv fn dir_answer(dir: str, req: bxum.Request) -> bxum.Response needs { std.sys.Fs } {
-    let raw = ""
-    for p in req.path_params() { if p.name == "path" { raw = p.value.clone() } }
+priv fn dir_answer(dir: str, raw: str, req: bxum.Request) -> bxum.Response needs { std.sys.Fs } {
     let .Some(rel) = dir_relative_path(raw) else { return bxum.Response.new(.NotFound) }
     let root = match try std.sys.Fs.resolve(dir) { .Ok(p) => p, .Err(e) => return io_error_response(e) }
     let wants_dir = rel.is_empty() || raw.ends_with("/")

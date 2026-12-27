@@ -1,0 +1,47 @@
+/// A proxy that passes on connections, for `https` through it.
+/// axum's example: http-proxy
+///
+///     curl -v -x http://127.0.0.1:3000 https://tokio.rs
+///
+/// It listens on localhost only, and lets clients reach port 443 only: whoever can use a proxy
+/// can reach what it can.
+namespace http_proxy
+
+/// The host and port of `target`, if it is one the proxy goes to.
+fn allowed(target: str) -> Option<(str, u16)> {
+    let .Ok(colon) = try std.text.rfind(target, ":") else { return .None }
+    let port: Option<u64> = try std.text.parse_u64(target[colon + 1..])
+    if colon == 0 || port != .Some(443) { return .None }
+    .Some((target[0..colon].clone(), 443))
+}
+
+/// Connects to the first address of `host` that answers.
+fn dial(host: str, port: u16) -> Option<std.os.Fd> from {} needs { std.sys.Net, std.sys.Dns } {
+    let .Ok(addresses) = try std.sys.Dns.resolve(host) else { return .None }
+    let timeout = std.os.Timespec { sec: 10, nsec: 0 }
+    for ip in addresses {
+        let .Ok(addr) = try std.sys.SocketAddr.parse_ip(ip, port) else { continue }
+        if (try std.sys.Net.connect(addr, .Some(timeout))) is .Ok(fd) { return .Some(fd) }
+    }
+    .None
+}
+
+fn pass_on(target: str, mut client: bxum.Wire) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    let .Some((host, port)) = allowed(target) else { return }
+    let .Some(fd) = dial(host, port) else { return }
+    let server = bxum.Wire.of_socket(move fd, std.bytes.Bytes.new())
+    let _ = client.relay(mut server, std.time.seconds(300))
+    server.close()
+}
+
+pub fn app(mut r: bxum.Router) needs { std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    r.get0("/", { => "Hello, World!" })
+    r.tunnel(
+        { (uri: bxum.Uri) -> bxum.Response => if allowed(uri.path) is .Some { bxum.Response {} } else { bxum.Response.new(.Forbidden) } },
+        { (uri: bxum.Uri, mut client: bxum.Wire) -> () => pass_on(uri.path, mut client) },
+    )
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

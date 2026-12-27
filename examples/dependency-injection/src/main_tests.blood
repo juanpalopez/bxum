@@ -1,0 +1,20 @@
+namespace dependency_injection
+
+priv fn ask(move req: bxum.Request, repo: std.sync.Shared<std.sync.Mutex<Map<str, User>>>) -> bxum.Response needs { Users, std.sys.Host } {
+    bxum.oneshot(move req, { mut r => app(mut r, repo) }) ?? bxum.Response.new(.InternalServerError)
+}
+
+test "both ways lead to the same repository" {
+    let repo = std.sync.Shared.new_mutex(Map.new<str, User>())
+    defer std.sync.Shared.release_mutex(move repo)
+    provide { std.sys.Host, Users.InMemory(repo) } {
+        for way in ["/trait", "/service"] {
+            let new = bxum.Request.new(.Post, "$way/users").with_header("content-type", "application/json").with_body(r#"{"name":"ann"}"#)
+            let user = std.json.decode<User>(ask(move new, repo).text())?
+            assert user.name == "ann"
+            assert ask(bxum.Request.new(.Get, "/trait/users/${user.id}"), repo).text().contains("ann")
+            assert ask(bxum.Request.new(.Get, "/service/users/${user.id}"), repo).text().contains("ann")
+        }
+        assert ask(bxum.Request.new(.Get, "/service/users/00000000-0000-0000-0000-000000000000"), repo).status == .NotFound
+    }
+}

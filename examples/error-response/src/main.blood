@@ -1,0 +1,42 @@
+/// One error type for everything that can go wrong, so that handlers can use `?` on any function.
+/// axum's example: anyhow-error-response
+///
+///     curl -i localhost:3000/          # 500 Something went wrong: ..
+///     curl -i localhost:3000/half/42   # 21
+///     curl -i localhost:3000/half/x
+namespace error_response
+
+/// Whatever went wrong, in words.
+struct AppError { message: str }
+
+impl bxum.IntoResponse for AppError {
+    fn into_response(move x: AppError) -> bxum.Response {
+        bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, "Something went wrong: ${x.message}"))
+    }
+}
+
+/// Makes the error of any function an [[AppError]].
+fn any<T, E: std.Show>(move result: Result<T, E>) -> Result<T, AppError> {
+    match move result {
+        .Ok(value) => .Ok(value),
+        .Err(e) => .Err(AppError { message: "$e" }),
+    }
+}
+
+enum Trouble { ItFailed }
+
+impl std.Show for Trouble { fn show(_x: Trouble, mut out: str) { out.push("it failed!") } }
+
+fn try_thing() fails { Trouble } { fail .ItFailed }
+
+/// Fails for text that is not a number, with an error of the standard library.
+fn half(text: str) -> str fails { std.json.Bad } { "${std.json.decode<u64>(text)? / 2}" }
+
+pub fn app(mut r: bxum.Router) {
+    r.get0("/", { => any(try try_thing()) })
+    r.get("/half/{number}", { (number: bxum.Path<str>) -> Result<str, AppError> => any(try half(number.value)) })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

@@ -1,0 +1,8 @@
+namespace graceful_shutdown
+
+test "no request runs for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/forever"), { mut r => app(mut r, std.time.millis(20)) })?
+        assert res.status == .RequestTimeout
+    }
+}

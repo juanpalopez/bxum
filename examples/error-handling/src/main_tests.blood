@@ -1,0 +1,22 @@
+namespace error_handling
+
+priv fn post(body: str, users: Users) -> str needs { std.sys.Net, std.Log, std.sys.Clock } {
+    let req = bxum.Request.new(.Post, "/users").with_header("content-type", "application/json").with_body(body)
+    let .Ok(res) = try bxum.oneshot(move req, { mut r => app(mut r, users) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "the client learns of its own errors, and the log of the app's" {
+    let users = Users.new()
+    let ring = log.Ring.Buffer.new(8)
+    defer ring.close()
+    provide { std.sys.Host, std.Log.Null, log.Ring(ring) } {
+        assert post(r#"{"name":"ann"}"#, users) == r#"200 {"id":1,"name":"ann","created_at":1337}"#
+        assert post("{}", users).starts_with(r#"422 {"message":"Failed to deserialize"#)
+        assert post(r#"{"name":"bob"}"#, users).starts_with(r#"200 {"id":2"#)
+        assert post(r#"{"name":"eve"}"#, users) == r#"500 {"message":"Something went wrong"}"#
+        let causes: u64 = 0
+        for record in ring.snapshot() { if record.msg == "an unexpected error in a handler" { causes += 1 } }
+        assert causes == 1
+    }
+}

@@ -1,0 +1,9 @@
+Package {
+    name: "parse-body-based-on-content-type"
+    src: "src"
+    entry: "parse_body_based_on_content_type.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

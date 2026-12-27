@@ -1,0 +1,18 @@
+/// `GET` routes answer `HEAD` too, without the body. A handler can look at the method to save the work.
+/// axum's example: handle-head-request
+///
+///     curl -i localhost:3000/get-head
+///     curl -I localhost:3000/get-head
+namespace handle_head_request
+
+fn get_head(method: bxum.Method) -> bxum.Response {
+    // Only worth it where making the body costs something.
+    if method is .Head { return bxum.Response {}.with_header("x-some-header", "header from HEAD") }
+    bxum.IntoResponse.into_response((bxum.AppendHeaders { fields: [("x-some-header", "header from GET")] }, "body from GET"))
+}
+
+pub fn app(mut r: bxum.Router) { r.get("/get-head", get_head) }
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}

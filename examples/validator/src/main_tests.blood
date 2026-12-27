@@ -1,0 +1,13 @@
+namespace validator
+
+priv fn get(path: str) -> str needs { std.sys.Net } {
+    let .Ok(res) = try bxum.oneshot(bxum.Request.new(.Get, path), { mut r => app(mut r) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "names are checked" {
+    provide { std.sys.Net.Live } {
+        for path in ["/", "/?name=", "/?name=X"] { assert get(path) == "400 Input validation error: [name: Can not be empty or a single letter]" }
+        assert get("/?name=LT") == "200 Hello, LT!"
+    }
+}

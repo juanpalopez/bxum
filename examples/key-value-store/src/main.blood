@@ -1,0 +1,68 @@
+/// A store in memory, with limits on everything a client can ask too much of.
+/// axum's example: key-value-store
+///
+///     curl localhost:3000/foo -d 'hello'
+///     curl localhost:3000/foo
+///     curl localhost:3000/keys
+///     curl -X DELETE localhost:3000/admin/key/foo -H 'authorization: Bearer secret-token'
+namespace key_value_store
+
+struct Entry { content_type: str, bytes: Vec<u8> }
+
+pub struct Store { entries: std.sync.Mutex<Map<str, Entry>>, running: bxum.layers.ConcurrencyLimit }
+
+pub fn Store.new() -> Store {
+    Store { entries: std.sync.Mutex.new(Map.new<str, Entry>()), running: bxum.layers.ConcurrencyLimit.new(1024) }
+}
+
+pub fn Store.close(move store: Store) {
+    let Store { entries, .. } = move store
+    let _ = std.sync.Mutex.into_inner(move entries)
+}
+
+fn get(store: Store, key: str) -> Result<bxum.Response, bxum.StatusCode> {
+    let found = store.entries.with { mut all => (try all.get(key)).ok() }
+    match found {
+        .Some(e) => .Ok(bxum.Response.of(e.bytes, e.content_type)),
+        .None => .Err(.NotFound),
+    }
+}
+
+fn set(store: Store, key: str, headers: bxum.HeaderMap, bytes: Vec<u8>) {
+    let content_type = headers.get("content-type") ?? "application/octet-stream"
+    let entry = Entry { content_type: content_type.to_owned(), bytes: bytes.clone() }
+    store.entries.with { mut all => all.insert(key.clone(), entry.clone()) }
+}
+
+pub fn app(mut r: bxum.Router, store: Store) needs { std.Log, std.sys.Clock, std.sys.Net, std.tasks.Tasks } {
+    bxum.layers.trace_http(mut r, bxum.layers.TraceOptions {}) { mut r =>
+        bxum.layers.concurrency_limit(mut r, store.running) { mut r =>
+            bxum.layers.timeout(mut r, std.time.seconds(10)) { mut r => routes(mut r, store) }
+        }
+    }
+}
+
+fn routes(mut r: bxum.Router, store: Store) needs { std.sys.Net } {
+    bxum.layers.compression(mut r, bxum.layers.Compression {}) { mut r =>
+        r.get("/{key}", { (key: bxum.Path<str>) -> Result<bxum.Response, bxum.StatusCode> => get(store, key.value) })
+    }
+    r.body_limit(5_120_000) { mut r =>
+        r.post3("/{key}", { (key: bxum.Path<str>, headers: bxum.HeaderMap, body: Vec<u8>) -> () => set(store, key.value, headers, body) })
+    }
+    r.get0("/keys", { => store.entries.with { mut all => std.text.join(all.keys(), "\n") } })
+    // A real app has users with roles, and a token that is not in its source.
+    r.nest("/admin") { mut r =>
+        bxum.layers.validate_bearer(mut r, "secret-token") { mut r =>
+            r.delete0("/keys", { => store.entries.with { mut all => all.clear() } })
+            r.delete("/key/{key}", { (key: bxum.Path<str>) -> () => { let _ = store.entries.with { mut all => all.remove(key.value) is .Some } } })
+        }
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    let store = Store.new()
+    defer store.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, log.Stderr(log.Stderr.Config {}) } {
+        bxum.server.serve(3000, { mut r => app(mut r, store) })?
+    }
+}

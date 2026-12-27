@@ -1,0 +1,30 @@
+/// Server-sent events: a page that shows what the server says every second.
+/// axum's example: sse
+///
+/// Open http://localhost:3000 and look at the browser's console, or
+///
+///     curl -N localhost:3000/sse
+namespace sse
+
+const PAGE: str = """
+<!doctype html>
+<script>
+  const events = new EventSource("/sse");
+  events.onmessage = (event) => console.log("Message from server", event.data);
+</script>
+"""
+
+pub fn app(mut r: bxum.Router, pause: std.time.Duration) needs { std.sys.Net, std.sys.Stdio, std.tasks.Tasks } {
+    r.get0("/", { => bxum.Html { text: PAGE } })
+    r.sse("/sse", { (agent: Option<bxum.extra.TypedHeader<bxum.extra.UserAgent>>, mut events: bxum.Sse) -> () =>
+        let who: str = match agent { .Some(a) => a.value.text.clone(), .None => "someone" }
+        let _ = try std.sys.Stdio.write_out("`$who` connected\n")
+        while events.send(bxum.SseEvent.new().data("hi!")) {
+            if !events.wait(pause) { break }
+        }
+    })
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r, std.time.seconds(1)) })? }
+}

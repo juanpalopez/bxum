@@ -1,0 +1,9 @@
+namespace global_404_handler
+
+test "paths without a route get the fallback" {
+    provide { std.sys.Net.Live } {
+        assert bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r) })?.status == .Ok
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/nowhere"), { mut r => app(mut r) })?
+        assert res.status == .NotFound && res.text() == "nothing to see here"
+    }
+}

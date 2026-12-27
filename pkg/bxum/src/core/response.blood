@@ -15,6 +15,9 @@ pub struct Response {
     pub status: StatusCode = .Ok,
     pub headers: HeaderMap = HeaderMap {},
     pub body: Body = Body.Empty,
+    /// Values a handler leaves for the middleware around it, such as the error behind a 500. They
+    /// are not sent.
+    pub extensions: Extensions = Extensions {},
 }
 
 pub fn Response.new(status: StatusCode) -> Response { Response { status } }

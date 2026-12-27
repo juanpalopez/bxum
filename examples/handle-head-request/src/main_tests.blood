@@ -1,0 +1,10 @@
+namespace handle_head_request
+
+test "GET has a body and HEAD has none" {
+    provide { std.sys.Net.Live } {
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/get-head"), { mut r => app(mut r) })?
+        assert res.headers.get("x-some-header") == .Some("header from GET") && res.text() == "body from GET"
+        let res = bxum.oneshot(bxum.Request.new(.Head, "/get-head"), { mut r => app(mut r) })?
+        assert res.headers.get("x-some-header") == .Some("header from HEAD") && res.bytes().is_empty()
+    }
+}

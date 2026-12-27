@@ -1,0 +1,11 @@
+namespace http_proxy
+
+test "only https goes through" {
+    assert allowed("tokio.rs:443") == .Some(("tokio.rs", 443))
+    assert allowed("[::1]:443") == .Some(("[::1]", 443))
+    for target in ["tokio.rs:22", "tokio.rs", ":443", "/", "tokio.rs:x"] { assert allowed(target) is .None }
+    provide { std.sys.Host } {
+        assert bxum.oneshot(bxum.Request.new(.Connect, "localhost:22"), { mut r => app(mut r) })?.status == .Forbidden
+        assert bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r) })?.text() == "Hello, World!"
+    }
+}

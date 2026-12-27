@@ -1,0 +1,9 @@
+Package {
+    name: "multipart-form"
+    src: "src"
+    entry: "multipart_form.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

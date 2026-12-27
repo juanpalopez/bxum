@@ -42,6 +42,8 @@ pub enum RouteKind {
     Receives,
     /// It runs in turns ([[Router.turns]]).
     Turns,
+    /// It sends the head itself ([[Router.respond]]).
+    Responds,
 }
 
 priv struct RouteEndpoint {
@@ -73,6 +75,8 @@ pub struct RouteTable {
     priv fallback_of: Vec<u32> = [],
     priv fallbacks: Vec<RouteFallback> = [],
     priv root: RouteFallback = RouteFallback {},
+    /// The [[Router.tunnel]] route.
+    priv tunnel: Option<RouteEndpoint> = .None,
     /// The layers that hold every route of the app: a request no route takes goes through them.
     priv outer: Vec<u32> = [],
     priv shapes: Vec<ScopeShape> = [],
@@ -188,6 +192,9 @@ priv fn RouteTable.inherit_fallbacks(mut t: RouteTable) {
 
 /// Finds what answers `method` on `path`, which is still percent-encoded.
 pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
+    if method is .Connect && !path.starts_with("/") {
+        if t.tunnel is .Some(e) { return RouteMatch { place: e.place.clone(), body_limit: e.body_limit } }
+    }
     let found = t.tree.lookup(path)
     let .Some(m) = move found else { return t.miss_at(path, .NotFound, t.outer.clone(), .None) }
     let endpoints = t.endpoints[m.entry.to_u64()]
@@ -296,7 +303,7 @@ pub fn RouteMatch.answer_reading(m: RouteMatch, mut req: Request, mut body: Body
     if req.method is .Connect && out.status.is_success() {
         out.headers.remove("content-length")
         out.headers.remove("transfer-encoding")
-        out.body = .Empty
+        if !(out.body is .Stream) { out.body = .Empty }
     }
     out
 }
@@ -503,8 +510,10 @@ pub fn Router.nest(mut r: Router, prefix: str, routes: (mut Router) -> ()) {
     r.leave(mark)
 }
 
-/// Takes as many segments off `path` as `prefix` has. What is left starts with `/`.
+/// Takes as many segments off `path` as `prefix` has. What is left starts with `/`. The `host:port`
+/// of a [[Router.tunnel]] stays whole.
 priv fn strip_prefix(path: str, prefix: str) -> str {
+    if !path.is_empty() && !path.starts_with("/") { return path.clone() }
     let at: u64 = 0
     for i in 0..prefix.len() {
         if prefix.byte(i) == '/' && i + 1 < prefix.len() {
@@ -616,7 +625,10 @@ pub fn Router.stream<A: FromRequest>(
     head: A -> Response from {},
     body: (A, mut Wire) -> (),
 ) {
-    if !reaches_route(mut r, methods, path) { return }
+    if reaches_route(mut r, methods, path) { answer_stream(mut r, head, body) }
+}
+
+priv fn answer_stream<A: FromRequest>(mut r: Router, head: A -> Response from {}, body: (A, mut Wire) -> ()) {
     if r.is_streaming {
         if (try A.from_request(mut r.req)) is .Ok(a) { body(a, mut r.wire) }
         return
@@ -626,6 +638,49 @@ pub fn Router.stream<A: FromRequest>(
         if res.status.is_success() || res.status is .SwitchingProtocols { res.body = .Stream }
         res
     })
+}
+
+/// Has a handler write the whole response, with the head once it knows that: [[Wire.start]] sends
+/// the head and [[Wire.write]] the body. Suits a response that comes from somewhere else, piece by
+/// piece, where the head of a [[Router.stream]] would have to be known before:
+///
+///     r.respond(MethodFilter.GET, "/copy", { (_u: (), mut out: bxum.Wire) -> () =>
+///         let other = open_other()
+///         if out.start(other.head()) { while other.next() is .Some(piece) { if !out.write(piece) { break } } }
+///     })
+///
+/// Middleware runs before the handler and sees a `200` without a body; the header fields it adds are
+/// sent too. A handler that never sends a head answers 500.
+pub fn Router.respond<A: FromRequest>(mut r: Router, methods: MethodFilter, path: str, handler: (A, mut Wire) -> ()) needs { std.sys.Net } {
+    r.names = .Responds
+    let is_wanted = reaches_route(mut r, methods, path)
+    r.names = .Plain
+    if !is_wanted { return }
+    if !r.is_streaming {
+        r.out = .Some(Response { body: .Stream })
+        return
+    }
+    match try A.from_request(mut r.req) {
+        .Ok(a) => handler(a, mut r.wire),
+        .Err(e) => { let _ = r.wire.start(e.into_response()) },
+    }
+}
+
+/// Answers `CONNECT host:port`, which a client sends to an HTTP proxy: when `head` answers with a
+/// success, `body` gets the connection as it is and passes bytes both ways, for which there is
+/// [[Wire.relay]]. The `host:port` is the path of [[Request.uri]]. An app has one tunnel at most.
+///
+/// Whoever reaches the server can then reach what it can reach: let `head` refuse every target that
+/// is not meant.
+pub fn Router.tunnel<A: FromRequest>(mut r: Router, head: A -> Response from {}, body: (A, mut Wire) -> ()) {
+    let leaf = r.next_leaf
+    r.next_leaf += 1
+    if r.is_collecting {
+        if r.table.tunnel is .Some { return r.table.fail_once(.Overlap { pattern: "CONNECT", methods: "CONNECT" }) }
+        r.table.tunnel = .Some(r.endpoint(MethodFilter.CONNECT, leaf))
+    } else if r.is_wanted(leaf) {
+        answer_stream(mut r, head, body)
+    }
 }
 
 /// Answers with the head of a response whose rest another handler writes. That one extracts again,

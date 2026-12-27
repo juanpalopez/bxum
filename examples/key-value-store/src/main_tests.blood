@@ -1,0 +1,20 @@
+namespace key_value_store
+
+priv fn ask(store: Store, move req: bxum.Request) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks, std.Log } {
+    let .Ok(res) = try bxum.oneshot(move req, { mut r => app(mut r, store) }) else { return "no route" }
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "keys are kept, listed, and deleted by the admin" {
+    let store = Store.new()
+    defer store.close()
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null } {
+        assert ask(store, bxum.Request.new(.Get, "/foo")) == "404 "
+        assert ask(store, bxum.Request.new(.Post, "/foo").with_body("hello")) == "200 "
+        assert ask(store, bxum.Request.new(.Get, "/foo")) == "200 hello"
+        assert ask(store, bxum.Request.new(.Get, "/keys")) == "200 foo"
+        assert ask(store, bxum.Request.new(.Delete, "/admin/key/foo")).starts_with("401 ")
+        assert ask(store, bxum.Request.new(.Delete, "/admin/key/foo").with_header("authorization", "Bearer secret-token")) == "200 "
+        assert ask(store, bxum.Request.new(.Get, "/keys")) == "200 "
+    }
+}

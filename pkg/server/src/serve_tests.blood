@@ -34,6 +34,21 @@ priv fn served_app(mut r: bxum.Router, gate: std.sync.Latch) needs { std.sys.Net
             for i in 0..3 { let _ = wire.write("part $i;") }
         },
     )
+    r.map_response({ (mut res: bxum.Response) -> () => res.headers.append("x-layer", "1") }) { mut r =>
+        r.respond(bxum.MethodFilter.GET, "/late/{status}", { (status: bxum.Path<u16>, mut out: bxum.Wire) -> () =>
+            if status.value == 0 { return }
+            let head = bxum.Response.new(bxum.StatusCode.from_u16(status.value)).with_header("content-length", "9").with_header("connection", "x")
+            let _ = out.start(move head)
+            let _ = out.write("late")
+        })
+    }
+    r.tunnel(
+        { (uri: bxum.Uri) -> bxum.Response => if uri.path == "x:1" { bxum.Response {} } else { bxum.Response.new(.Forbidden) } },
+        { (_uri: bxum.Uri, mut wire: bxum.Wire) -> () =>
+            while wire.inbox().len() < 4 { if wire.fill() == 0 { break } }
+            let _ = wire.write("<${std.text.from_utf8_lossy(wire.inbox())}>")
+        },
+    )
     r.stream(
         bxum.MethodFilter.GET,
         "/hold",
@@ -80,6 +95,35 @@ test "receive: a form from the socket" {
             assert talk(port, "$head${body.len()}\r\n\r\n$body${ask_text("GET / HTTP/1.1")}")?.contains("||a 3;skip 0;b 1500000;HTTP/1.1 200 OK|")
             assert talk(port, "$head${body.len() - 9}\r\nConnection: close\r\n\r\n${body[0..body.len() - 9]}")?.starts_with("HTTP/1.1 400 ")
             assert talk(port, "${head}4000000\r\n\r\n--XX")?.starts_with("HTTP/1.1 413 ")
+        } }?
+    }
+}
+
+test "serve: a head sent late" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            let next = ask_text("GET / HTTP/1.1")
+            // The connection goes on after a body in chunks, and after none.
+            let ok = talk(port, "GET /late/201 HTTP/1.1\r\nHost: x\r\n\r\n$next")?
+            assert ok.starts_with("HTTP/1.1 201 Created|transfer-encoding: chunked|x-layer: 1||4|late|0||HTTP/1.1 200 OK|")
+            let none = talk(port, "GET /late/304 HTTP/1.1\r\nHost: x\r\n\r\n$next")?
+            assert none.starts_with("HTTP/1.1 304 Not Modified|x-layer: 1||HTTP/1.1 200 OK|")
+            let head = talk(port, "HEAD /late/200 HTTP/1.1\r\nHost: x\r\n\r\n$next")?
+            assert head.starts_with("HTTP/1.1 200 OK|content-length: 9|x-layer: 1||HTTP/1.1 200 OK|")
+            assert talk(port, "GET /late/200 HTTP/1.0\r\n\r\n")? == "HTTP/1.0 200 OK|x-layer: 1|connection: close||late"
+            for bad in ["/late/0", "/late/101"] {
+                assert talk(port, ask_text("GET $bad HTTP/1.1"))?.starts_with("HTTP/1.1 500 ")
+            }
+            assert talk(port, ask_text("GET /late/x HTTP/1.1"))?.starts_with("HTTP/1.1 400 ")
+        } }?
+    }
+}
+
+test "serve: a tunnel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            assert talk(port, "CONNECT x:1 HTTP/1.1\r\nHost: x:1\r\n\r\nabcd")? == "HTTP/1.1 200 OK||<abcd>"
+            assert talk(port, "CONNECT x:2 HTTP/1.1\r\nHost: x:2\r\nConnection: close\r\n\r\n")?.starts_with("HTTP/1.1 403 ")
         } }?
     }
 }
@@ -268,7 +312,7 @@ test "serve: responses" {
             assert !talk(port, ask_text("GET /broken HTTP/1.1"))?.contains("hidden")
             assert talk(port, ask_text("GET /peer HTTP/1.1"))?.ends_with("||unknown")
             assert talk(port, ask_text("OPTIONS * HTTP/1.1"))?.starts_with("HTTP/1.1 404 ")
-            assert talk(port, ask_text("CONNECT a.example:443 HTTP/1.1"))?.starts_with("HTTP/1.1 404 ")
+            assert talk(port, ask_text("CONNECT a.example:443 HTTP/1.1"))?.starts_with("HTTP/1.1 403 ")
             assert talk(port, "nonsense\r\n\r\n")? == "HTTP/1.1 400 Bad Request|content-type: text/plain; charset=utf-8|content-length: 22|connection: close||malformed request line"
             assert talk(port, "GET / HTTP/1.0\r\n\r\n")?.starts_with("HTTP/1.0 200 OK|")
             assert talk(port, ask_text("GET /stream HTTP/1.1"))? == "HTTP/1.1 200 OK|transfer-encoding: chunked|connection: close||7|part 0;|7|part 1;|7|part 2;|0||"

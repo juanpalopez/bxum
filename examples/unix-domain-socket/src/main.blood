@@ -1,0 +1,45 @@
+/// A server on a Unix socket, and a client that asks it.
+/// axum's example: unix-domain-socket
+///
+///     blood run unix_domain_socket.main
+///
+/// While a server runs on one, `curl --unix-socket <path> http://localhost/` works as well.
+namespace unix_domain_socket
+
+pub fn app(mut r: bxum.Router) { r.get0("/", { => "Hello, World!" }) }
+
+fn ask(path: str) -> str needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?
+    let answer = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut answer, 65_536)? > 0 {}
+    std.text.from_utf8_lossy(answer.view_of())
+}
+
+/// Serves on `path` for as long as one client takes, and answers what that one got.
+pub fn talk(path: str) -> str needs { bxum.server.Serving, std.sys.Unix } fails { bxum.server.ServeError, std.sys.IoError } {
+    let stop = bxum.server.Stop.new()
+    defer stop.release()
+    let listener = bxum.server.listen_unix(path)?
+    let config = bxum.server.ServeConfig { stops_on_signals: false }
+    scope {
+        let client = fork {
+            let answer = try ask(path)
+            stop.now()
+            answer
+        }
+        let served = try bxum.server.serve_until(move listener, config, stop, { mut r => app(mut r) })
+        let answer = client.join_ok()
+        served?
+        answer?
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "${std.sys.temp_dir()}/bxum-${std.sys.Process.pid()}.sock"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Stdio.write_out("${talk(path)?}\n")?
+    }
+}

@@ -1,0 +1,84 @@
+/// Two ways to give an app its database without naming which: a trait, and a service.
+/// axum's example: dependency-injection
+///
+///     curl localhost:3000/trait/users -H 'content-type: application/json' -d '{"name":"ann"}'
+///     curl localhost:3000/trait/users/<id>
+///     curl localhost:3000/service/users/<id>
+///
+/// A trait suits what the app gets as an argument. A service suits what many functions use, far down
+/// the calls: whoever runs the app provides a layer, and `needs` says who uses it.
+namespace dependency_injection
+
+@derive(std.Json)
+struct User { id: str, name: str }
+
+@derive(std.Json)
+struct NewUser { name: str }
+
+pub trait UserRepo {
+    fn find(repo: Self, id: str) -> Option<User>
+    fn save(repo: Self, user: User)
+}
+
+/// Routes over any repository.
+fn users<R: UserRepo + ?Discard>(mut r: bxum.Router, repo: R) needs { std.sys.Random, std.sys.Clock } {
+    r.post("/users", { (new: bxum.Json<NewUser>) -> Result<bxum.Json<User>, bxum.StatusCode> => try {
+        let user = make_user(new.value.name)?
+        UserRepo.save(repo, user)
+        bxum.Json { value: user }
+    } })
+    r.get("/users/{id}", { (id: bxum.Path<std.Uuid>) -> Option<bxum.Json<User>> =>
+        match UserRepo.find(repo, id.value.text()) { .Some(value) => .Some(bxum.Json { value }), .None => .None }
+    })
+}
+
+/// The same as a service.
+pub shareable service Users {
+    fn find(id: str) -> Option<User>;
+    fn save(user: User);
+}
+
+fn users_of_service(mut r: bxum.Router) needs { Users, std.sys.Random, std.sys.Clock } {
+    r.post("/users", { (new: bxum.Json<NewUser>) -> Result<bxum.Json<User>, bxum.StatusCode> => try {
+        let user = make_user(new.value.name)?
+        Users.save(user)
+        bxum.Json { value: user }
+    } })
+    r.get("/users/{id}", { (id: bxum.Path<std.Uuid>) -> Option<bxum.Json<User>> =>
+        match Users.find(id.value.text()) { .Some(value) => .Some(bxum.Json { value }), .None => .None }
+    })
+}
+
+fn make_user(name: str) -> User needs { std.sys.Random, std.sys.Clock } fails { bxum.StatusCode } {
+    let id = std.Uuid.v7() ?? fail bxum.StatusCode.InternalServerError
+    User { id: id.text(), name: name.clone() }
+}
+
+/// Users in memory: the one repository there is here.
+impl UserRepo for std.sync.Shared<std.sync.Mutex<Map<str, User>>> {
+    fn find(repo: std.sync.Shared<std.sync.Mutex<Map<str, User>>>, id: str) -> Option<User> {
+        std.sync.Shared.with_mutex(repo) { mut all => (try all.get(id)).ok() }
+    }
+    fn save(repo: std.sync.Shared<std.sync.Mutex<Map<str, User>>>, user: User) {
+        std.sync.Shared.with_mutex(repo) { mut all => all.insert(user.id.clone(), user.clone()) }
+    }
+}
+
+/// The service on top of the same repository.
+pub layer Users.InMemory(table: std.sync.Shared<std.sync.Mutex<Map<str, User>>>): Users {
+    fn find(id: str) -> Option<User> { UserRepo.find(table, id) }
+    fn save(user: User) { UserRepo.save(table, user) }
+}
+
+pub fn app(mut r: bxum.Router, repo: std.sync.Shared<std.sync.Mutex<Map<str, User>>>) needs { Users, std.sys.Random, std.sys.Clock } {
+    r.nest("/trait") { mut r => users(mut r, repo) }
+    r.nest("/service") { mut r => users_of_service(mut r) }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    let repo = std.sync.Shared.new_mutex(Map.new<str, User>())
+    defer std.sync.Shared.release_mutex(move repo)
+    provide { std.sys.Host, std.tasks.PoolTasks, Users.InMemory(repo) } {
+        bxum.server.serve(3000, { mut r => app(mut r, repo) })?
+    }
+}

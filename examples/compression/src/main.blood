@@ -1,0 +1,21 @@
+/// Takes compressed requests and gives compressed responses, with gzip, deflate or zstd.
+/// axum's example: compression
+///
+///     curl -i localhost:3000 --compressed -H 'content-type: application/json' -d '{"name":"foo"}'
+///     echo '{"name":"foo"}' | gzip | curl localhost:3000 -H 'content-type: application/json' \
+///         -H 'content-encoding: gzip' --data-binary @-
+///
+/// Brotli is not among them: the standard library has none.
+namespace compression
+
+pub fn app(mut r: bxum.Router) {
+    bxum.layers.request_decompression(mut r, bxum.layers.RequestDecompression {}) { mut r =>
+        bxum.layers.compression(mut r, bxum.layers.Compression {}) { mut r =>
+            r.post("/", { (body: bxum.Json<std.json.Value>) -> bxum.Json<std.json.Value> => bxum.Json { value: body.value.clone() } })
+        }
+    }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.server.serve(3000, { mut r => app(mut r) })? }
+}
