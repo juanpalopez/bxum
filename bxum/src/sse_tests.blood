@@ -1,0 +1,186 @@
+namespace bxum
+
+priv fn replies_sse_text(e: SseEvent) -> str { std.text.from_utf8_lossy(e.encode()) }
+
+/// The fields of one encoded event; a comment is under `comment`.
+priv fn replies_sse_fields(payload: str) -> Map<str, str> {
+    let fields = Map.new<str, str>()
+    for line in payload.lines() {
+        if line.is_empty() { break }
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let key = if colon == 0 { "comment" } else { line[0..colon].clone() }
+        let value = if colon + 1 < line.len() { std.text.trim(line[colon + 1..]) } else { "" }
+        fields.insert(key, value)
+    }
+    fields
+}
+
+/// Splits a stream body into its events, each with its blank line.
+priv fn replies_sse_events(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    loop (at: u64 = 0) {
+        if at >= body.len() { break }
+        let end = std.bytes.find(body, at, body.len(), "\n\n")
+        if end == body.len() { out.push(body[at..].clone()); break }
+        out.push(body[at..end + 2].clone())
+        continue(end + 2)
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct RepliesFoo { foo: str }
+
+test "a leading space in data is kept" {
+    assert replies_sse_text(SseEvent.new().data("\tfoobar")) == "data: \tfoobar\n\n"
+    assert replies_sse_text(SseEvent.new().data(" foobar")) == "data:  foobar\n\n"
+}
+
+test "pieces of data join as one write would" {
+    let e = SseEvent.new()
+    for piece in ["", "moon ", "star\nsun", "", "set", "", " bye\r"] { e.push_data(piece) }
+    assert replies_sse_text(e) == "data: moon star\ndata: sunset bye\rdata: \n\n"
+    assert replies_sse_text(SseEvent.new()) == "\n"
+    assert replies_sse_text(SseEvent.new().data("")) == "\n"
+}
+
+test "CRLF is one line ending" {
+    assert replies_sse_text(SseEvent.new().data("first\r\nsecond")) == "data: first\r\ndata: second\n\n"
+}
+
+test "data does not depend on where the pieces were cut" {
+    let data = "first\r\nsecond\rthird\nfourth\r"
+    let expected = "data: first\r\ndata: second\rdata: third\ndata: fourth\rdata: \n\n"
+    for i in 0..=data.len() {
+        for j in i..=data.len() {
+            let e = SseEvent.new()
+            e.push_data(data[0..i])
+            e.push_data(data[i..j])
+            e.push_data(data[j..])
+            assert replies_sse_text(e) == expected
+        }
+    }
+}
+
+test "line breaks in JSON text split into data lines" {
+    let e = SseEvent.new().data("{\r\"foo\":  \n\r\r   \"bar\\n\"\n}")
+    assert replies_sse_text(e) == "data: {\rdata: \"foo\":  \ndata: \rdata: \rdata:    \"bar\\n\"\ndata: }\n\n"
+    assert replies_sse_text(SseEvent.new().json_data(RepliesFoo { foo: "bar" })) == "data: {\"foo\":\"bar\"}\n\n"
+}
+
+test "raw events go out as they are" {
+    assert replies_sse_text(SseEvent.raw("data: hi\n\n")) == "data: hi\n\n"
+    assert replies_sse_text(SseEvent.raw([])) == "\n"
+    assert replies_sse_text(SseEvent.raw("data: hi")) == "data: hi"
+    assert replies_sse_text(SseEvent.raw("data: hi\n\n").comment("x")?) == "data: hi\n\n: x\n\n"
+}
+
+test "event, id and comments are one line each, and an id has no NUL" {
+    for bad in ["a\nb", "a\rb", "\r\n"] {
+        assert (try SseEvent.new().event(bad)) is .Err(SseFieldError { field: "event", .. })
+        assert (try SseEvent.new().id(bad)) is .Err(SseFieldError { field: "id", .. })
+        assert (try SseEvent.new().comment(bad)) is .Err(SseFieldError { field: "comment", .. })
+    }
+    let nul = try SseEvent.new().id("a\u{0}b")
+    assert nul is .Err(SseFieldError { message: "Event ID cannot contain null characters", .. })
+}
+
+test "fields set twice keep the last value" {
+    let e = SseEvent.new().event("a")?.event("b")?.data("x").data("y").retry(std.time.seconds(1)).retry(std.time.millis(1500))
+    assert replies_sse_text(e) == "event: b\nretry: 1500\ndata: y\n\n"
+}
+
+test "an event stream sends its events with the right head" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.sse("/", { (_u: (), mut sse: Sse) -> () =>
+                let _ = sse.send(SseEvent.new().data("one").comment("this is a comment") ?? SseEvent.new())
+                let _ = sse.send(SseEvent.new().json_data(RepliesFoo { foo: "bar" }))
+                let third = try { SseEvent.new().event("three")?.retry(std.time.seconds(30)).id("unique-id")? }
+                if third is .Ok(e) { let _ = sse.send(e) }
+            })
+        })?
+        assert res.status == .Ok
+        assert res.headers.get("content-type") == .Some("text/event-stream")
+        assert res.headers.get("cache-control") == .Some("no-cache")
+        assert res.headers.get("x-accel-buffering") == .Some("no")
+        let events = replies_sse_events(res.text())
+        assert events.len() == 3
+        let one = replies_sse_fields(events[0])
+        assert one.get("data")? == "one" && one.get("comment")? == "this is a comment"
+        let two = replies_sse_fields(events[1])
+        assert two.get("data")? == "{\"foo\":\"bar\"}" && !two.contains("comment")
+        let three = replies_sse_fields(events[2])
+        assert three.get("event")? == "three" && three.get("retry")? == "30000" && three.get("id")? == "unique-id"
+        assert !three.contains("comment")
+    }
+}
+
+test "raw events reach the client byte for byte" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.sse("/", { (_u: (), mut sse: Sse) -> () =>
+                let _ = sse.send(SseEvent.raw("data: one\n\n"))
+                let _ = sse.send(SseEvent.raw(":raw two\n\n"))
+            })
+        })?
+        assert res.text() == "data: one\n\n:raw two\n\n"
+    }
+}
+
+priv fn replies_resume_app(mut r: Router) needs { std.sys.Net } {
+    r.sse("/", { (_u: (), mut sse: Sse) -> () =>
+        let _ = sse.send(SseEvent.new().data("after ${sse.last_event_id() ?? "none"}"))
+    })
+}
+
+test "the handler sees Last-Event-ID" {
+    provide { std.sys.Net.Live } {
+        assert oneshot(Request.new(.Get, "/").with_header("last-event-id", "41"), replies_resume_app)?.text() == "data: after 41\n\n"
+        assert oneshot(Request.new(.Get, "/"), replies_resume_app)?.text() == "data: after none\n\n"
+    }
+}
+
+test "waiting sends a keep-alive each time the stream is quiet for the interval" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let res = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.sse("/", { (_u: (), mut sse: Sse) -> () =>
+                sse.keep_alive(std.time.millis(2), SseEvent.new().comment("keep-alive-text") ?? SseEvent.new())
+                for _ in 0..2 {
+                    let _ = sse.send(SseEvent.new().data("msg"))
+                    // Quiet for 9 ms: keep-alives at 2, 4, 6 and 8 ms.
+                    let _ = sse.wait(std.time.millis(9))
+                }
+                let _ = sse.send(SseEvent.new().data("msg"))
+            })
+        })?
+        let events = replies_sse_events(res.text())
+        assert events.len() == 11
+        for i in 0..events.len() {
+            let fields = replies_sse_fields(events[i])
+            if i % 5 == 0 { assert fields.get("data")? == "msg" } else { assert fields.get("comment")? == "keep-alive-text" }
+        }
+    }
+}
+
+test "the default keep-alive is an empty comment, and an interval of zero sends none" {
+    provide { std.sys.Net.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let res = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.sse("/", { (_u: (), mut sse: Sse) -> () =>
+                sse.keep_alive(std.time.millis(1), SseEvent.raw(":\n\n"))
+                assert sse.wait(std.time.millis(1))
+                sse.keep_alive(std.time.millis(0), SseEvent.raw(":x\n\n"))
+                assert sse.wait(std.time.millis(3))
+            })
+        })?
+        assert res.text() == ":\n\n"
+        assert replies_sse_text(SseEvent.new().comment("")?) == ": \n\n"
+    }
+}
+
+test "only GET reaches an event stream" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Post, "/"), { mut r => r.sse("/", { (_u: (), mut _sse: Sse) -> () => () }) })?
+        assert res.status == .MethodNotAllowed
+    }
+}

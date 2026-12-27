@@ -1,0 +1,76 @@
+/// Small responses: HTML, redirects, an empty 204, and headers that add to the ones there.
+namespace bxum
+
+/// An HTML page, sent as `text/html; charset=utf-8`.
+pub struct Html { pub text: str }
+
+impl IntoResponse for Html {
+    fn into_response(move x: Html) -> Response {
+        let Html { text } = move x
+        Response.of(std.text.into_bytes(move text).into_vec(), "text/html; charset=utf-8")
+    }
+}
+
+/// Sends the client to another location. As a tuple part it sets the status and `location`
+/// and keeps the body: `(Redirect.to("/done"), Html { text: "Done" })`.
+///
+/// A location that cannot be a header value, such as one with a line break, answers 500.
+@derive(Eq, Show)
+pub struct Redirect { priv status: StatusCode, priv location: str }
+
+/// `303 See Other`: the client follows with a `GET`, as after a form was posted.
+pub fn Redirect.to(location: str) -> Redirect { Redirect { status: .SeeOther, location: location.clone() } }
+
+/// `307 Temporary Redirect`: the client repeats the method and body.
+pub fn Redirect.temporary(location: str) -> Redirect { Redirect { status: .TemporaryRedirect, location: location.clone() } }
+
+/// `308 Permanent Redirect`: like [[Redirect.temporary]], and clients may remember it.
+pub fn Redirect.permanent(location: str) -> Redirect { Redirect { status: .PermanentRedirect, location: location.clone() } }
+
+pub fn Redirect.status_code(r: Redirect) -> StatusCode { r.status }
+
+pub fn Redirect.location(r: Redirect) -> view str { r.location }
+
+impl IntoResponse for Redirect {
+    fn into_response(move x: Redirect) -> Response {
+        if !is_field_value(x.location) {
+            return IntoResponse.into_response((StatusCode.InternalServerError, "invalid redirect location"))
+        }
+        let r = Response { status: x.status }
+        r.headers.insert("location", x.location)
+        r
+    }
+}
+
+/// Sets the status and `location`. An invalid location marks the headers, so the server answers
+/// 500 whatever comes after it in the tuple.
+impl IntoResponseParts for Redirect {
+    fn apply(move x: Redirect, mut r: Response) {
+        r.status = x.status
+        r.headers.insert("location", x.location)
+    }
+}
+
+/// `204 No Content`. `()` answers `200 OK` with an empty body, as in axum.
+@derive(Copy, Eq, Show)
+pub struct NoContent {}
+
+impl IntoResponse for NoContent { fn into_response(move _x: NoContent) -> Response { Response.new(.NoContent) } }
+
+/// Header fields added after the ones already there, where a plain `Vec<(str, str)>` part
+/// replaces fields of the same name: `(cookies, AppendHeaders { fields: [("set-cookie", "a=1")] }, body)`.
+pub struct AppendHeaders { pub fields: Vec<(str, str)> }
+
+impl IntoResponseParts for AppendHeaders {
+    fn apply(move x: AppendHeaders, mut r: Response) {
+        for (name, value) in x.fields { r.headers.append(name, value) }
+    }
+}
+
+impl IntoResponse for AppendHeaders {
+    fn into_response(move x: AppendHeaders) -> Response {
+        let r = Response {}
+        AppendHeaders.apply(move x, mut r)
+        r
+    }
+}

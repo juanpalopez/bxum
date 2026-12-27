@@ -1,0 +1,113 @@
+namespace bxum
+
+@derive(Params, Eq, Show)
+priv struct ParamsTestPage {
+    page: u64 = 1,
+    size: Option<u32>,
+    tag: Option<str>,
+    @Params(rename: "value") values: Vec<str>,
+    name: str,
+    limit: Option<u8> = .Some(10),
+}
+
+@derive(FromParam, Params, Eq, Show)
+priv enum ParamsTestColor { A, B, @FromParam(rename: "c") C }
+
+@derive(FromParam, Eq, Show)
+priv enum ParamsTestOne { Only }
+
+@derive(FromParam, Eq, Show)
+priv enum ParamsTestTwo { Yes, No }
+
+@derive(Params, Eq, Show)
+priv struct ParamsTestShades { color: ParamsTestColor, more: Vec<ParamsTestColor>, maybe: Option<ParamsTestColor>, id: Option<std.Uuid> }
+
+@derive(Params, Eq, Show)
+priv struct ParamsTestEmpty {}
+
+priv fn params_test_list(pairs: [(str, str)]) -> ParamList {
+    ParamList { pairs: [PathParam { name: n.clone(), value: v.clone() } for (n, v) in pairs] }
+}
+
+priv fn params_test_error<T: Params>(pairs: [(str, str)]) -> str {
+    match try Params.from_params<T>(params_test_list(pairs)) {
+        .Ok(_) => "ok",
+        .Err(e) => "${e.name}|${e.message}",
+    }
+}
+
+test "derive: a struct reads fields by name, defaults when missing" {
+    let p = Params.from_params<ParamsTestPage>(params_test_list([("name", "x"), ("value", "1"), ("size", "5"), ("value", "2"), ("other", "ignored")]))?
+    assert p == ParamsTestPage { page: 1, size: .Some(5), tag: .None, values: ["1", "2"], name: "x", limit: .Some(10) }
+    let q = Params.from_params<ParamsTestPage>(params_test_list([("page", "3"), ("name", ""), ("limit", "4")]))?
+    assert q == ParamsTestPage { page: 3, size: .None, tag: .None, values: [], name: "", limit: .Some(4) }
+    assert Params.from_params<ParamsTestEmpty>(params_test_list([("a", "1")]))? == ParamsTestEmpty {}
+}
+
+test "derive: empty text is none for an option, but not for an option of str" {
+    let p = Params.from_params<ParamsTestPage>(params_test_list([("name", "x"), ("size", ""), ("tag", ""), ("limit", "")]))?
+    assert p.size is .None
+    assert p.tag == .Some("")
+    assert p.limit is .None
+}
+
+test "derive: missing, repeated and bad fields" {
+    assert params_test_error<ParamsTestPage>([("page", "2")]) == "name|missing field `name`"
+    assert params_test_error<ParamsTestPage>([("name", "a"), ("name", "b")]) == "name|duplicate field `name`"
+    assert params_test_error<ParamsTestPage>([("name", "a"), ("size", "1"), ("size", "2")]) == "size|duplicate field `size`"
+    assert params_test_error<ParamsTestPage>([("name", "a"), ("page", "1"), ("page", "2")]) == "page|duplicate field `page`"
+    assert params_test_error<ParamsTestPage>([("name", "a"), ("page", "-1")]) == "page|invalid digit found in string"
+    assert params_test_error<ParamsTestPage>([("name", "a"), ("limit", "256")]) == "limit|number too large to fit in target type"
+    assert params_test_error<ParamsTestShades>([("color", "c"), ("more", "A"), ("more", "x")]) == "more|unknown variant `x`, expected one of `A`, `B`, `c`"
+    let e = try Params.from_params<ParamsTestPage>(params_test_list([("name", "a"), ("size", "x")]))
+    assert e is .Err(ParamError { kind: .Field { value: "x", expected: "u32" }, .. })
+}
+
+test "derive: a struct writes its fields in order" {
+    let out = ParamList {}
+    Params.to_params(ParamsTestPage { page: 2, size: .None, tag: .Some("t"), values: ["a", "b"], name: "n", limit: .Some(3) }, mut out)
+    assert out == params_test_list([("page", "2"), ("tag", "t"), ("value", "a"), ("value", "b"), ("name", "n"), ("limit", "3")])
+    let back = Params.from_params<ParamsTestPage>(out)?
+    assert back.values == ["a", "b"] && back.limit == .Some(3)
+}
+
+test "derive: an enum reads variant names, case and all" {
+    assert FromParam.from_param<ParamsTestColor>("A")? == .A
+    assert FromParam.from_param<ParamsTestColor>("B")? == .B
+    assert FromParam.from_param<ParamsTestColor>("c")? == .C
+    assert FromParam.to_param<ParamsTestColor>(.C) == "c"
+    assert FromParam.to_param<ParamsTestColor>(.A) == "A"
+    let lower = try FromParam.from_param<ParamsTestColor>("a")
+    assert lower is .Err(ParamError { message: "unknown variant `a`, expected one of `A`, `B`, `c`", kind: .Value { value: "a", expected: "" }, .. })
+    let renamed = try FromParam.from_param<ParamsTestColor>("C")
+    assert renamed is .Err(ParamError { message: "unknown variant `C`, expected one of `A`, `B`, `c`", .. })
+    let one = try FromParam.from_param<ParamsTestOne>("x")
+    assert one is .Err(ParamError { message: "unknown variant `x`, expected `Only`", .. })
+    let two = try FromParam.from_param<ParamsTestTwo>("")
+    assert two is .Err(ParamError { message: "unknown variant ``, expected `Yes` or `No`", .. })
+}
+
+test "derive: enums and uuids as fields" {
+    let s = Params.from_params<ParamsTestShades>(params_test_list([("color", "B"), ("more", "c"), ("more", "A"), ("maybe", ""), ("id", "67e55044-10b1-426f-9247-bb680e5fe0c8")]))?
+    assert s.color == .B && s.more == [.C, .A] && s.maybe is .None
+    assert s.id == .Some(std.Uuid.parse("67e55044-10b1-426f-9247-bb680e5fe0c8")?)
+}
+
+priv fn params_test_derive_app(mut r: Router) {
+    r.on(MethodFilter.GET, "/color/{c}", { (p: Path<ParamsTestColor>) -> str => FromParam.to_param(p.value) })
+    r.on(MethodFilter.GET, "/shades", { (q: Query<ParamsTestShades>) -> str => "${q.value.color} ${q.value.more.len()}" })
+}
+
+test "derive: through Path and Query" {
+    provide { std.sys.Net.Live } {
+        let ok = oneshot(Request.new(.Get, "/color/c"), params_test_derive_app)?
+        assert ok.text() == "c"
+        let bad = oneshot(Request.new(.Get, "/color/D"), params_test_derive_app)?
+        assert bad.status == .BadRequest
+        assert bad.text() == "Invalid URL: Cannot parse `c` with value `D`: unknown variant `D`, expected one of `A`, `B`, `c`"
+        let q = oneshot(Request.new(.Get, "/shades?color=A&more=B&more=B"), params_test_derive_app)?
+        assert q.text() == "ParamsTestColor.A 2"
+        let qe = oneshot(Request.new(.Get, "/shades?color=z"), params_test_derive_app)?
+        assert qe.text() == "Failed to deserialize query string: color: unknown variant `z`, expected one of `A`, `B`, `c`"
+    }
+}

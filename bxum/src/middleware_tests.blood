@@ -1,0 +1,299 @@
+namespace bxum
+
+// Ports of axum/src/middleware/{from_fn,map_request,map_response,from_extractor}.rs and of the
+// layer tests in axum/src/routing/tests/mod.rs.
+
+priv fn middleware_insert_header(mut req: Request, next: (mut Request) -> Response) -> Response {
+    req.headers.insert("x-axum-test", "ok")
+    next(mut req)
+}
+
+priv fn middleware_header_of(req: Request) -> str { (req.headers.get("x-axum-test") ?? "-").to_owned() }
+
+test "a layer changes the request" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.layer(middleware_insert_header, { mut r => r.get("/", middleware_header_of) }) }
+        assert routing_ask(.Get, "/", { mut r => app(mut r) }) == "200 ok"
+    }
+}
+
+/// Adds its name to the request's `x-trace` on the way in and the response's on the way out.
+priv fn middleware_a(mut req: Request, next: (mut Request) -> Response) -> Response { middleware_trace("a", mut req, next) }
+
+priv fn middleware_b(mut req: Request, next: (mut Request) -> Response) -> Response { middleware_trace("b", mut req, next) }
+
+priv fn middleware_trace(name: str, mut req: Request, next: (mut Request) -> Response) -> Response {
+    req.headers.append("x-trace", name)
+    let res = next(mut req)
+    res.headers.append("x-trace", name)
+    res
+}
+
+priv fn middleware_traced(res: Response) -> str {
+    "${res.status.as_u16()} ${res.text()} ${std.text.join(res.headers.get_all("x-trace"), ",")}"
+}
+
+priv fn middleware_order_app(mut r: Router) {
+    r.layer(middleware_a, { mut r =>
+        r.layer(middleware_b, { mut r =>
+            r.get("/", { (req: Request) -> str => std.text.join(req.headers.get_all("x-trace"), ",") })
+        })
+    })
+}
+
+test "the outer layer sees the request first and the response last" {
+    provide { std.sys.Net.Live } {
+        assert middleware_traced(oneshot(Request.new(.Get, "/"), middleware_order_app)?) == "200 a,b b,a"
+        // Both layers hold every route, so a miss goes through both.
+        assert middleware_traced(oneshot(Request.new(.Get, "/x"), middleware_order_app)?) == "404  b,a"
+        assert middleware_traced(oneshot(Request.new(.Post, "/"), middleware_order_app)?) == "405  b,a"
+    }
+}
+
+priv fn middleware_partial_app(mut r: Router) {
+    r.get0("/open", { => "open" })
+    r.layer(middleware_a, { mut r => r.get0("/wrapped", { => "wrapped" }) })
+}
+
+test "a layer that does not hold every route wraps its own 405 but no 404" {
+    provide { std.sys.Net.Live } {
+        assert middleware_traced(oneshot(Request.new(.Get, "/wrapped"), middleware_partial_app)?) == "200 wrapped a"
+        assert middleware_traced(oneshot(Request.new(.Post, "/wrapped"), middleware_partial_app)?) == "405  a"
+        assert middleware_traced(oneshot(Request.new(.Post, "/open"), middleware_partial_app)?) == "405  "
+        assert middleware_traced(oneshot(Request.new(.Get, "/nope"), middleware_partial_app)?) == "404  "
+    }
+}
+
+test "a 405 goes through the layers every route of its path is in" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.layer(middleware_a, { mut r =>
+                r.layer(middleware_b, { mut r => r.get0("/", { => "get" }) })
+                r.post0("/", { => "post" })
+            })
+        }
+        assert middleware_traced(oneshot(Request.new(.Put, "/"), { mut r => app(mut r) })?) == "405  a"
+        assert middleware_traced(oneshot(Request.new(.Get, "/"), { mut r => app(mut r) })?) == "200 get b,a"
+        assert middleware_traced(oneshot(Request.new(.Post, "/"), { mut r => app(mut r) })?) == "200 post a"
+    }
+}
+
+priv fn middleware_bearer(mut req: Request, next: (mut Request) -> Response) -> Response {
+    if req.headers.get("authorization") == .Some("Bearer password") { return next(mut req) }
+    Response.new(.Unauthorized)
+}
+
+priv fn middleware_route_layer_app(mut r: Router) {
+    r.route_layer(middleware_bearer, { mut r => r.get0("/foo", { => () }) })
+    r.fallback0({ => (StatusCode.NotFound, "fallback") })
+}
+
+test "a route layer wraps its routes only" {
+    provide { std.sys.Net.Live } {
+        let ok = Request.new(.Get, "/foo").with_header("authorization", "Bearer password")
+        assert routing_send(move ok, middleware_route_layer_app) == "200 "
+        assert routing_ask(.Get, "/foo", middleware_route_layer_app) == "401 "
+        assert routing_ask(.Get, "/not-found", middleware_route_layer_app) == "404 fallback"
+        // axum answers 401 here, and its test says 405 would be nicer.
+        assert routing_ask(.Post, "/foo", middleware_route_layer_app) == "405  allow=GET,HEAD"
+        assert routing_ask(.Get, "/foo/x", { mut r => r.route_layer(middleware_bearer, { mut r => r.get0("/foo", { => () }) }) }) == "404 "
+    }
+}
+
+test "a route layer does not wrap the fallbacks named in it" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.route_layer(middleware_bearer, { mut r =>
+                r.get0("/a", { => "a" })
+                r.fallback0({ => "fallback" })
+                r.method_not_allowed_fallback0({ => "wrong method" })
+            })
+        }
+        assert routing_ask(.Get, "/a", { mut r => app(mut r) }) == "401 "
+        assert routing_ask(.Get, "/b", { mut r => app(mut r) }) == "200 fallback"
+        assert routing_ask(.Post, "/a", { mut r => app(mut r) }) == "200 wrong method"
+    }
+}
+
+priv fn middleware_merged_app(mut r: Router) {
+    r.layer(middleware_bearer, { mut r => r.get0("/", { => () }) })
+    r.get0("/public", { => () })
+}
+
+test "a layer in one of two merged routers stays there" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", middleware_merged_app) == "401 "
+        assert routing_send(Request.new(.Get, "/").with_header("authorization", "Bearer password"), middleware_merged_app) == "200 "
+        assert routing_ask(.Get, "/doesnt-exist", middleware_merged_app) == "404 "
+        assert routing_ask(.Get, "/public", middleware_merged_app) == "200 "
+    }
+}
+
+priv struct MiddlewareCounter { name: str, seen: std.sync.Mutex<u64> }
+
+priv fn middleware_count(c: MiddlewareCounter, mut req: Request, next: (mut Request) -> Response) -> Response {
+    let n = c.seen.with { mut n =>
+        n += 1
+        n
+    }
+    let res = next(mut req)
+    res.headers.insert("x-count", "${c.name} $n")
+    res
+}
+
+priv fn middleware_counted_app(mut r: Router, c: MiddlewareCounter) {
+    r.layer_with(c, middleware_count, { mut r => r.get0("/", { => () }) })
+}
+
+test "layer_with lends state to the middleware, for every request" {
+    provide { std.sys.Net.Live } {
+        let c = MiddlewareCounter { name: "count", seen: std.sync.Mutex.new(0u64) }
+        let first = try oneshot(Request.new(.Get, "/"), { mut r => middleware_counted_app(mut r, c) })
+        let missed = try oneshot(Request.new(.Get, "/not-found"), { mut r => middleware_counted_app(mut r, c) })
+        let MiddlewareCounter { seen, .. } = move c
+        assert std.sync.Mutex.into_inner(move seen) == 2
+        let first = first?
+        let missed = missed?
+        assert first.headers.get("x-count") == .Some("count 1")
+        assert missed.status == .NotFound
+        assert missed.headers.get("x-count") == .Some("count 2")
+    }
+}
+
+priv fn middleware_deny_with(c: str, mut _req: Request, _next: (mut Request) -> Response) -> Response {
+    IntoResponse.into_response((StatusCode.Forbidden, c.clone()))
+}
+
+test "route_layer_with keeps misses out" {
+    provide { std.sys.Net.Live } {
+        let reason = "no"
+        let app: fn(mut Router) -> () = { mut r => r.get0("/open", { => "open" }) }
+        assert routing_ask(.Get, "/a", { mut r =>
+            r.route_layer_with(reason, middleware_deny_with, { mut r => r.get0("/a", { => () }) })
+            app(mut r)
+        }) == "403 no"
+        assert routing_ask(.Get, "/b", { mut r =>
+            r.route_layer_with(reason, middleware_deny_with, { mut r => r.get0("/a", { => () }) })
+            app(mut r)
+        }) == "404 "
+    }
+}
+
+test "map_request changes the request" {
+    provide { std.sys.Net.Live } {
+        let value = "foo"
+        assert routing_ask(.Get, "/", { mut r =>
+            r.map_request({ mut req =>
+                req.headers.insert("x-axum-test", value)
+                .Ok(())
+            }, { mut r => r.get("/", middleware_header_of) })
+        }) == "200 foo"
+    }
+}
+
+test "map_request may answer in place of the routes" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", { mut r =>
+            r.map_request({ mut _req => .Err(IntoResponse.into_response((StatusCode.InternalServerError, "something went wrong"))) }, { mut r =>
+                r.get0("/", { => "unreachable" })
+            })
+        }) == "500 something went wrong"
+    }
+}
+
+priv fn middleware_stamped_app(mut r: Router, prefix: str) needs { std.sys.Clock } {
+    r.map_request({ mut req =>
+        req.headers.insert("x-axum-test", "$prefix ${std.sys.Clock.now()}")
+        .Ok(())
+    }, { mut r =>
+        r.map_response({ mut res => res.headers.insert("x-at", "${std.sys.Clock.now()}") }, { mut r =>
+            r.get("/", middleware_header_of)
+        })
+    })
+}
+
+test "map_request and map_response closures capture state and use services" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let prefix = "at"
+        let res = oneshot(Request.new(.Get, "/"), { mut r => middleware_stamped_app(mut r, prefix) })?
+        let now = "${std.sys.Clock.now()}"
+        assert res.text() == "at $now"
+        assert res.headers.get("x-at") == .Some(now)
+    }
+}
+
+test "map_response wraps the 404 of an app without routes" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.map_response({ mut res => res.headers.insert("x-foo", "foo") }, { mut _r => () })
+        })?
+        assert res.status == .NotFound
+        assert res.headers.get("x-foo") == .Some("foo")
+    }
+}
+
+test "map_response may replace the response" {
+    provide { std.sys.Net.Live } {
+        let teapot = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.map_response({ mut res =>
+                res.status = .ImATeapot
+                res.headers.insert("x-foo", "bar")
+            }, { mut r => r.get0("/", { => () }) })
+        })?
+        assert teapot.status == .ImATeapot
+        assert teapot.headers.get("x-foo") == .Some("bar")
+        let body = oneshot(Request.new(.Get, "/"), { mut r =>
+            r.map_response({ mut res => res = IntoResponse.into_response("…") }, { mut r => r.get0("/", { => () }) })
+        })?
+        assert body.text() == "…"
+    }
+}
+
+test "map_response sees the Allow header of a 405" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Post, "/"), { mut r =>
+            r.map_response({ mut res =>
+                let allow = (res.headers.get("allow") ?? "-").to_owned()
+                res.headers.insert("x-allow", allow)
+            }, { mut r => r.get0("/", { => () }) })
+        })?
+        assert res.headers.get("x-allow") == .Some("GET,HEAD")
+    }
+}
+
+/// Lets a request through when its `authorization` header is the secret.
+priv struct MiddlewareAuth { user: str }
+
+impl FromRequest for MiddlewareAuth {
+    fn from_request(mut req: Request) -> MiddlewareAuth fails { Rejection } {
+        if req.headers.get("authorization") == .Some("secret") { return MiddlewareAuth { user: "me" } }
+        fail Rejection.with(StatusCode.Unauthorized)
+    }
+}
+
+test "require rejects unless the extractor accepts" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.require<MiddlewareAuth>({ mut r => r.get0("/", { => "in" }) })
+            r.get0("/open", { => "open" })
+        }
+        assert routing_ask(.Get, "/", { mut r => app(mut r) }) == "401 "
+        assert routing_send(Request.new(.Get, "/").with_header("authorization", "secret"), { mut r => app(mut r) }) == "200 in"
+        assert routing_ask(.Get, "/open", { mut r => app(mut r) }) == "200 open"
+        assert routing_ask(.Get, "/nope", { mut r => app(mut r) }) == "404 "
+        assert routing_ask(.Post, "/", { mut r => app(mut r) }) == "405  allow=GET,HEAD"
+    }
+}
+
+test "require leaves the body for the handler" {
+    provide { std.sys.Net.Live } {
+        let req = Request.new(.Post, "/").with_body(b"hello")
+        assert routing_send(move req, { mut r =>
+            r.require<RoutingBody>({ mut r => r.post("/", { (b: RoutingBody) -> str => b.text.clone() }) })
+        }) == "200 hello"
+        let big = Request.new(.Post, "/").with_body(b"hello")
+        assert routing_send(move big, { mut r =>
+            r.body_limit(2, { mut r => r.require<RoutingBody>({ mut r => r.post("/", { (b: RoutingBody) -> str => b.text.clone() }) }) })
+        }).starts_with("413 ")
+    }
+}

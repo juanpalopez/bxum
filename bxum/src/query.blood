@@ -1,0 +1,55 @@
+/// The query string, read into a typed value.
+namespace bxum
+
+/// The query string read as a `T`, usually a `@derive(bxum.Params)` struct. A field that is a
+/// `Vec` takes every value of a repeated key. No query is the empty list, so a struct whose
+/// fields may all be missing reads from `/path` alone.
+///
+///     @derive(bxum.Params)
+///     struct Pagination { page: u64 = 1, per_page: Option<u64> }
+///     r.on(MethodFilter.GET, "/items", { (q: bxum.Query<Pagination>) -> str => "page ${q.value.page}" })
+pub struct Query<T> { pub value: T }
+
+impl<T: Params> FromRequest for Query<T> {
+    fn from_request(mut req: Request) -> Query<T> fails { Rejection } { Query.from_uri<T>(req.uri)? }
+}
+
+/// Reads the query of `uri`; a failure is [[RejectionKind.InvalidQuery]].
+pub fn Query.from_uri<T: Params>(uri: Uri) -> Query<T> from {} fails { Rejection } {
+    let text = match uri.query { .Some(q) => q[..], .None => "" }
+    Query { value: read_form_params<T>(text, .InvalidQuery, "Failed to deserialize query string")? }
+}
+
+/// The query string as the client sent it, still percent-encoded; `.None` without a `?`.
+pub struct RawQuery { pub value: Option<str> }
+
+impl FromRequest for RawQuery {
+    fn from_request(mut req: Request) -> RawQuery fails { Rejection } { RawQuery { value: req.uri.query.clone() } }
+}
+
+/// Splits `text`, a query or a form body, into its decoded pairs and reads them as a `T`. A
+/// failure rejects as `kind`, with a message that starts with `what`.
+priv fn read_form_params<T: Params>(text: str, kind: RejectionKind, what: str) -> T from {} fails { Rejection } {
+    let list = ParamList {}
+    let at: u64 = 0
+    while true {
+        let param: Option<std.url.Param> = try { .Some(std.url.next_param(text, mut at)?) } catch {
+            NotFound {} => .None,
+            std.Malformed { .. } => fail Rejection.new(kind, "${what}: invalid percent-encoding or UTF-8"),
+        }
+        let .Some(std.url.Param { key, value }) = move param else { break }
+        list.pairs.push(PathParam { name: key, value })
+    }
+    match try T.from_params(list) {
+        .Ok(v) => v,
+        .Err(e) => fail Rejection.new(kind, "${what}: ${form_error_text(e)}"),
+    }
+}
+
+/// What serde_html_form says of `e`: the parameter, then the reason.
+priv fn form_error_text(e: ParamError) -> str {
+    match e.kind {
+        .Value { .. } | .ValueAt { .. } | .Field { .. } if !e.name.is_empty() => "${e.name}: ${e.message}",
+        _ => e.message.clone(),
+    }
+}

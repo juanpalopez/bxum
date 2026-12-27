@@ -1,0 +1,66 @@
+/// URL-encoded forms, read from a request and sent as a response.
+namespace bxum
+
+/// A form read as a `T`, usually a `@derive(bxum.Params)` struct. `GET` and `HEAD` read the
+/// query; other methods read the body, which must be sent as
+/// `application/x-www-form-urlencoded`. As a response, it is sent encoded that way.
+pub struct Form<T> { pub value: T }
+
+/// A form that does not read as a `T` rejects with [[RejectionKind.InvalidForm]] (`422`); from
+/// the query of a `GET` or `HEAD` with [[RejectionKind.InvalidQuery]] (`400`), as axum answers.
+impl<T: Params> FromRequest for Form<T> {
+    fn from_request(mut req: Request) -> Form<T> fails { Rejection } {
+        if req.method is .Get | .Head {
+            let text = match req.uri.query { .Some(q) => q[..], .None => "" }
+            return Form { value: read_form_params<T>(text, .InvalidQuery, "Failed to deserialize form")? }
+        }
+        let bytes = form_body(mut req)?
+        let .Ok(text) = try std.bytes.Bytes.from_vec(move bytes).into_str() else {
+            fail Rejection.new(.InvalidForm, "Failed to deserialize form body: invalid UTF-8")
+        }
+        Form { value: read_form_params<T>(text, .InvalidForm, "Failed to deserialize form body")? }
+    }
+}
+
+/// `application/x-www-form-urlencoded`, with `+` for a space.
+impl<T: Params> IntoResponse for Form<T> {
+    fn into_response(move x: Form<T>) -> Response {
+        let list = ParamList {}
+        T.to_params(x.value, mut list)
+        let text = ""
+        for p in list.pairs {
+            if !text.is_empty() { text.push("&") }
+            std.url.encode_form(mut text, p.name)
+            text.push("=")
+            std.url.encode_form(mut text, p.value)
+        }
+        Response.of(std.text.into_bytes(move text).into_vec(), "application/x-www-form-urlencoded")
+    }
+}
+
+/// The form's bytes, not decoded: the query of a `GET` or `HEAD`, else the body.
+pub struct RawForm { pub bytes: Vec<u8> }
+
+impl FromRequest for RawForm {
+    fn from_request(mut req: Request) -> RawForm fails { Rejection } {
+        if req.method is .Get | .Head {
+            return RawForm { bytes: match req.uri.query { .Some(q) => std.bytes.of_str(q), .None => [] } }
+        }
+        RawForm { bytes: form_body(mut req)? }
+    }
+}
+
+/// Takes the body of a request that says it is a URL-encoded form.
+priv fn form_body(mut req: Request) -> Vec<u8> fails { Rejection } {
+    let is_form = match req.headers.get("content-type") {
+        .Some(v) => {
+            let end = std.bytes.find_byte(v, 0, v.len(), ';')
+            std.text.eq_ignore_ascii_case(std.text.trim_view(v[0..end]), "application/x-www-form-urlencoded")
+        },
+        .None => false,
+    }
+    if !is_form {
+        fail Rejection.new(.InvalidFormContentType, "Form requests must have `Content-Type: application/x-www-form-urlencoded`")
+    }
+    req.take_body()?
+}

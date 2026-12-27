@@ -1,0 +1,108 @@
+namespace bxum
+
+@derive(Params, Eq, Show)
+priv struct QueryTestPagination { size: Option<u64>, page: Option<u64> }
+
+@derive(Params)
+priv struct QueryTestN { n: i32 }
+
+@derive(Params)
+priv struct QueryTestFooBar { foo: str, bar: u32 }
+
+@derive(Params)
+priv struct QueryTestMany { foo: Vec<str>, bar: u32 }
+
+@derive(Params)
+priv struct QueryTestValues { @Params(rename: "value") values: Vec<str> }
+
+@derive(Params, Eq, Show)
+priv struct QueryTestEdge { tag: Option<str>, size: Option<u8>, q: str = "-" }
+
+priv fn query_test_of<T: Params>(target: str) -> Result<T, Rejection> from {} {
+    match try Query.from_uri<T>(Uri.parse(target)) {
+        .Ok(q) => .Ok(q.value),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn query_test_error<T: Params>(target: str) -> str {
+    match try Query.from_uri<T>(Uri.parse(target)) {
+        .Ok(_) => "ok",
+        .Err(e) => "${e.status().as_u16()} ${e.message}",
+    }
+}
+
+test "query: optional fields" {
+    assert query_test_of<QueryTestPagination>("/test")? == QueryTestPagination { size: .None, page: .None }
+    assert query_test_of<QueryTestPagination>("/test?size=10")? == QueryTestPagination { size: .Some(10), page: .None }
+    assert query_test_of<QueryTestPagination>("/test?size=10&page=20")? == QueryTestPagination { size: .Some(10), page: .Some(20) }
+}
+
+test "query: a rejection names the field" {
+    assert query_test_error<QueryTestN>("/?n=hi") == "400 Failed to deserialize query string: n: invalid digit found in string"
+    assert query_test_error<QueryTestN>("/") == "400 Failed to deserialize query string: missing field `n`"
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/?n=hi"), { mut r => r.on(MethodFilter.GET, "/", { (_: Query<QueryTestN>) -> () => () }) })?
+        assert res.status == .BadRequest
+        assert res.text() == "Failed to deserialize query string: n: invalid digit found in string"
+    }
+}
+
+test "query: from a uri" {
+    let v = query_test_of<QueryTestFooBar>("http://example.com/path?foo=hello&bar=42")?
+    assert v.foo == "hello" && v.bar == 42
+    assert query_test_error<QueryTestFooBar>("/path?foo=hello&bar=invalid") == "400 Failed to deserialize query string: bar: invalid digit found in string"
+    let m = query_test_of<QueryTestMany>("/path?foo=hello&bar=42&foo=goodbye")?
+    assert m.foo == ["hello", "goodbye"] && m.bar == 42
+}
+
+test "query: repeated keys fill a vec" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Post, "/?value=one&value=two").with_header("content-type", "application/x-www-form-urlencoded"), { mut r =>
+            r.on(MethodFilter.POST, "/", { (q: Query<QueryTestValues>) -> str => std.text.join(q.value.values, ",") })
+        })?
+        assert res.status == .Ok && res.text() == "one,two"
+    }
+    assert query_test_of<QueryTestValues>("/")?.values.is_empty()
+}
+
+test "query: escapes, plus signs and empty values" {
+    assert query_test_of<QueryTestEdge>("/?tag=a+b%20c&q=%E2%9C%93")? == QueryTestEdge { tag: .Some("a b c"), size: .None, q: "✓" }
+    assert query_test_of<QueryTestEdge>("/?tag=&size=")? == QueryTestEdge { tag: .Some(""), size: .None, q: "-" }
+    assert query_test_of<QueryTestEdge>("/?tag&&size=3&")? == QueryTestEdge { tag: .Some(""), size: .Some(3), q: "-" }
+    assert query_test_of<QueryTestEdge>("/?q=")? == QueryTestEdge { tag: .None, size: .None, q: "" }
+    assert query_test_of<QueryTestEdge>("/?")? == QueryTestEdge { tag: .None, size: .None, q: "-" }
+    assert query_test_error<QueryTestN>("/?n=") == "400 Failed to deserialize query string: n: cannot parse integer from empty string"
+    assert query_test_error<QueryTestEdge>("/?tag=%zz") == "400 Failed to deserialize query string: invalid percent-encoding or UTF-8"
+    assert query_test_error<QueryTestEdge>("/?tag=%ff") == "400 Failed to deserialize query string: invalid percent-encoding or UTF-8"
+    assert query_test_error<QueryTestEdge>("/?%zz=1") == "400 Failed to deserialize query string: invalid percent-encoding or UTF-8"
+}
+
+test "query: overflow and repeated scalars are rejected" {
+    assert query_test_error<QueryTestEdge>("/?size=256") == "400 Failed to deserialize query string: size: number too large to fit in target type"
+    assert query_test_of<QueryTestEdge>("/?size=255")?.size == .Some(255)
+    assert query_test_error<QueryTestN>("/?n=1&n=2") == "400 Failed to deserialize query string: duplicate field `n`"
+    assert query_test_error<QueryTestN>("/?n=-2147483649") == "400 Failed to deserialize query string: n: number too small to fit in target type"
+    assert query_test_error<u64>("/?n=-1") == "400 Failed to deserialize query string: n: invalid digit found in string"
+    assert query_test_of<u64>("/?n=7")? == 7
+    assert query_test_error<u64>("/?n=1&m=2") == "400 Failed to deserialize query string: invalid length 2, expected 1"
+}
+
+test "query: other shapes" {
+    let pairs = query_test_of<Vec<(str, str)>>("/?a=1&b=2&a=3")?
+    assert pairs == [("a", "1"), ("b", "2"), ("a", "3")]
+    let m = query_test_of<Map<str, str>>("/?a=1&b=2&a=3")?
+    assert m.get_view("a") == .Some("3")
+    let none = query_test_of<Vec<(str, str)>>("/")?
+    assert none.is_empty()
+}
+
+priv fn query_test_raw_app(mut r: Router) { r.on(MethodFilter.GET, "/", { (q: RawQuery) -> str => q.value.clone() ?? "none" }) }
+
+test "query: raw query" {
+    provide { std.sys.Net.Live } {
+        assert oneshot(Request.new(.Get, "/?a=1&b=%20"), query_test_raw_app)?.text() == "a=1&b=%20"
+        assert oneshot(Request.new(.Get, "/"), query_test_raw_app)?.text() == "none"
+        assert oneshot(Request.new(.Get, "/?"), query_test_raw_app)?.text() == ""
+    }
+}

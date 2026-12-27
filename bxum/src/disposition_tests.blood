@@ -1,0 +1,50 @@
+namespace bxum
+
+priv fn replies_disposition(a: Attachment<str>) -> str {
+    let res = a.clone().into_response()
+    (res.headers.get("content-disposition") ?? "-").to_owned()
+}
+
+test "an attachment without a file name" {
+    let res = Attachment.new("data").into_response()
+    assert res.headers.get("content-disposition") == .Some("attachment")
+    assert res.text() == "data"
+    assert res.headers.get("content-type") == .Some("text/plain; charset=utf-8")
+}
+
+test "an attachment with a file name and a content type" {
+    assert replies_disposition(Attachment.new("data").filename("report.pdf")) == "attachment; filename=\"report.pdf\""
+    let res = Attachment.new("a,b").filename("x.csv").content_type("text/csv").into_response()
+    assert res.headers.get_all("content-type") == ["text/csv"]
+}
+
+test "a non-ASCII file name also gets filename*" {
+    assert replies_disposition(Attachment.new("data").filename("Bericht-März.pdf"))
+        == "attachment; filename=\"Bericht-März.pdf\"; filename*=UTF-8''Bericht-M%C3%A4rz.pdf"
+}
+
+test "a file name that cannot be sent is left out" {
+    assert replies_disposition(Attachment.new("data").filename("a\r\nx-evil: 1")) == "attachment"
+    let res = Attachment.new("data").content_type("text/\nplain").into_response()
+    assert res.headers.get("content-type") == .Some("text/plain; charset=utf-8")
+}
+
+test "quotes and backslashes in file names are escaped" {
+    assert replies_disposition(Attachment.new("data").filename("evil\"; filename*=UTF-8''pwned.txt; x=\""))
+        == "attachment; filename=\"evil\\\"; filename*=UTF-8''pwned.txt; x=\\\"\""
+    assert replies_disposition(Attachment.new("data").filename("file\\name.txt")) == "attachment; filename=\"file\\\\name.txt\""
+}
+
+test "quoted strings escape quotes and backslashes" {
+    assert escape_quoted("report.pdf") == "report.pdf"
+    assert escape_quoted("evil\"; filename*=UTF-8''pwned.txt; x=\"") == "evil\\\"; filename*=UTF-8''pwned.txt; x=\\\""
+    assert escape_quoted("file\\name.txt") == "file\\\\name.txt"
+}
+
+test "content disposition values" {
+    assert ContentDisposition { kind: .Inline }.value() == "inline"
+    let form = ContentDisposition { kind: .FormData, name: .Some("field\"; x=\"1"), filename: .Some("ü.txt") }
+    assert form.value() == "form-data; name=\"field\\\"; x=\\\"1\"; filename=\"ü.txt\""
+    let res = IntoResponse.into_response((ContentDisposition { kind: .Inline, filename: .Some("a.txt") }, "x"))
+    assert res.headers.get("content-disposition") == .Some("inline; filename=\"a.txt\"")
+}

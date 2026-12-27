@@ -1,0 +1,44 @@
+namespace bxum
+
+priv fn look(t: PathTree, path: str) -> str {
+    match t.lookup(path) {
+        .Some(m) => {
+            let out = t.pattern(m.entry).to_owned()
+            for p in m.params { out.push(" ${p.name}=${p.value}") }
+            out
+        },
+        .None => "-",
+    }
+}
+
+test "specific patterns win and the search backs up" {
+    let t = PathTree.new()
+    for p in ["/", "/users", "/users/{id}", "/users/me", "/users/{id}/posts", "/users/me/avatar", "/{*rest}", "/img/{name}.png", "/img/{name}", "/a/", "/b{{x}}"] {
+        let _ = t.insert(p)?
+    }
+    assert look(t, "/") == "/"
+    assert look(t, "/users") == "/users"
+    assert look(t, "/users/7") == "/users/{id} id=7"
+    assert look(t, "/users/me") == "/users/me"
+    assert look(t, "/users/me/posts") == "/users/{id}/posts id=me"
+    assert look(t, "/users/7/nope") == "/{*rest} rest=users/7/nope"
+    assert look(t, "/img/cat.png") == "/img/{name}.png name=cat"
+    assert look(t, "/img/cat.gif") == "/img/{name} name=cat.gif"
+    assert look(t, "/a/") == "/a/"
+    assert look(t, "/a") == "/{*rest} rest=a"
+    assert look(t, "/b{x}") == "/b{{x}}"
+    assert look(t, "/users/") == "/{*rest} rest=users/"
+}
+
+test "bad and conflicting patterns are refused" {
+    let t = PathTree.new()
+    for p in ["", "x", "/{", "/{}", "/}", "/{a}{b}", "/{*}", "/{*a}/b", "/x{*a}"] {
+        assert (try t.insert(p)) is .Err(.BadPattern { .. })
+    }
+    let _ = t.insert("/{a}/x")?
+    assert t.insert("/{b}/y")? == 1
+    assert (try t.insert("/{b}/x")) == .Err(.Conflict { pattern: "/{b}/x", with: "/{a}/x" })
+    let _ = t.insert("/r/{*a}")?
+    assert (try t.insert("/r/{*b}")) is .Err(.Conflict { .. })
+    assert t.insert("/{a}/x")? == 0
+}

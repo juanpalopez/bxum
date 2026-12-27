@@ -1,0 +1,216 @@
+namespace bxum
+
+@derive(bind.Pack)
+priv struct InfoFoo { name: str }
+
+impl ExtensionKey for InfoFoo { fn extension_key() -> str { "bxum.tests.InfoFoo" } }
+
+@derive(bind.Pack)
+priv struct InfoBar { name: str }
+
+impl ExtensionKey for InfoBar { fn extension_key() -> str { "bxum.tests.InfoBar" } }
+
+priv fn info_add_foo(mut req: Request, next: (mut Request) -> Response) -> Response {
+    req.extensions.insert(InfoFoo { name: "foo" })
+    next(mut req)
+}
+
+/// Puts the matched and nested paths the middleware saw in the response's head.
+priv fn info_paths_seen(mut req: Request, next: (mut Request) -> Response) -> Response {
+    let matched = match try req.extract<MatchedPath>() { .Ok(p) => p.value, .Err(_) => "-" }
+    let nested = match try req.extract<NestedPath>() { .Ok(p) => p.value, .Err(_) => "-" }
+    let res = next(mut req)
+    res.headers.insert("x-matched", matched)
+    res.headers.insert("x-nested", nested)
+    res
+}
+
+priv fn info_get(target: str, app: (mut Router) -> ()) -> Response needs { std.sys.Net } {
+    oneshot(Request.new(.Get, target), app) ?? Response.new(.InternalServerError)
+}
+
+priv fn info_matched(p: MatchedPath) -> str { p.value.clone() }
+
+priv fn info_nested(p: NestedPath) -> str { p.value.clone() }
+
+priv fn info_extension_app(mut r: Router) {
+    r.layer(info_add_foo, { mut r =>
+        r.on(MethodFilter.GET, "/requires_foo", { (foo: Extension<InfoFoo>) -> str => foo.value.name.clone() })
+        r.on(MethodFilter.GET, "/optional_foo", { (foo: Option<Extension<InfoFoo>>) -> str =>
+            match foo { .Some(f) => f.value.name.clone(), .None => "none" }
+        })
+        r.on(MethodFilter.GET, "/requires_bar", { (bar: Extension<InfoBar>) -> str => bar.value.name.clone() })
+        r.on(MethodFilter.GET, "/optional_bar", { (bar: Option<Extension<InfoBar>>) -> str =>
+            match bar { .Some(b) => b.value.name.clone(), .None => "none" }
+        })
+    })
+}
+
+test "extension: extractor" {
+    provide { std.sys.Net.Live } {
+        let res = info_get("/requires_foo", info_extension_app)
+        assert res.status == .Ok
+        assert res.text() == "foo"
+        assert info_get("/optional_foo", info_extension_app).text() == "foo"
+        let res = info_get("/requires_bar", info_extension_app)
+        assert res.status == .InternalServerError
+        assert res.text() == "Missing request extension: Extension of type `bxum.tests.InfoBar` was not found. Perhaps you forgot to add it? See `bxum.Extensions`."
+        let res = info_get("/optional_bar", info_extension_app)
+        assert res.status == .Ok
+        assert res.text() == "none"
+    }
+}
+
+priv fn info_head(x: (Method, Uri, Version, HeaderMap)) -> str {
+    let (m, u, v, h) = x
+    "${m.as_str()} ${u.text()} ${v} ${h.get("x-a") ?? "-"}"
+}
+
+test "info: method, uri, version and headers" {
+    provide { std.sys.Net.Live } {
+        let req = Request.new(.Put, "/head?q=1").with_header("X-A", "b")
+        let res = oneshot(move req, { mut r => r.on(MethodFilter.ANY, "/head", info_head) })?
+        assert res.text() == "PUT /head?q=1 Version.Http11 b"
+    }
+}
+
+priv fn info_uris(uri: Uri, original: OriginalUri) -> str { "${uri.text()} ${original.value.text()}" }
+
+test "original uri: keeps the nested prefix" {
+    provide { std.sys.Net.Live } {
+        let res = info_get("/api/users?x=1", { mut r => r.nest("/api", { mut r => r.on2(MethodFilter.GET, "/users", info_uris) }) })
+        assert res.text() == "/users?x=1 /api/users?x=1"
+    }
+}
+
+priv fn info_deep_app(mut r: Router) {
+    r.nest("/{a}", { mut r => r.nest("/{b}", { mut r => r.on(MethodFilter.GET, "/{c}", info_matched) }) })
+}
+
+test "matched path: on handlers" {
+    provide { std.sys.Net.Live } {
+        assert info_get("/foo", { mut r => r.on(MethodFilter.GET, "/{a}", info_matched) }).text() == "/{a}"
+        assert info_get("/foo/bar", { mut r => r.nest("/{a}", { mut r => r.on(MethodFilter.GET, "/{b}", info_matched) }) }).text() == "/{a}/{b}"
+        assert info_get("/foo/bar/baz", info_deep_app).text() == "/{a}/{b}/{c}"
+        assert info_get("/api", { mut r => r.nest("/api", { mut r => r.on(MethodFilter.GET, "/", info_matched) }) }).text() == "/api"
+    }
+}
+
+priv fn info_layered_app(mut r: Router) {
+    r.nest("/{a}", { mut r => r.layer(info_paths_seen, { mut r => r.on0(MethodFilter.GET, "/{b}", { => () }) }) })
+    r.nest("/foo{one}", { mut r => r.layer(info_paths_seen, { mut r => r.on0(MethodFilter.GET, "/bar{two}", { => () }) }) })
+    r.nest("/api", { mut r => r.layer(info_paths_seen, { mut r => r.on0(MethodFilter.GET, "/users", { => () }) }) })
+}
+
+test "matched path: in middleware on a nested router" {
+    provide { std.sys.Net.Live } {
+        let res = info_get("/foo/bar", info_layered_app)
+        assert res.status == .Ok
+        assert res.headers.get("x-matched") == .Some("/{a}/{b}")
+        assert info_get("/foo1/bar2", info_layered_app).headers.get("x-matched") == .Some("/foo{one}/bar{two}")
+    }
+}
+
+priv fn info_has_matched(p: Option<MatchedPath>) -> str { if p is .Some(_) { "some" } else { "none" } }
+
+test "matched path: not in a fallback" {
+    provide { std.sys.Net.Live } {
+        let res = info_get("/foo/bar", { mut r => r.fallback(info_has_matched) })
+        assert res.status == .Ok
+        assert res.text() == "none"
+        let res = info_get("/x", { mut r => r.fallback(info_matched) })
+        assert res.status == .InternalServerError
+        assert res.text() == "No matched path found"
+    }
+}
+
+priv fn info_colon_app(mut r: Router) { r.on(MethodFilter.GET, "/:foo", info_matched) }
+
+priv fn info_star_app(mut r: Router) { r.on(MethodFilter.GET, "/*foo", info_matched) }
+
+test "matched path: literal colon and asterisk" {
+    provide { std.sys.Net.Live } {
+        assert info_get("/:foo", info_colon_app).text() == "/:foo"
+        assert info_get("/:bar", info_colon_app).status == .NotFound
+        assert info_get("/foo", info_colon_app).status == .NotFound
+        assert info_get("/*foo", info_star_app).text() == "/*foo"
+        assert info_get("/*bar", info_star_app).status == .NotFound
+    }
+}
+
+test "nested path: levels, fallbacks and middleware" {
+    provide { std.sys.Net.Live } {
+        assert info_get("/api/users", { mut r => r.nest("/api", { mut r => r.on(MethodFilter.GET, "/users", info_nested) }) }).text() == "/api"
+        let res = info_get("/api/v2/users", { mut r =>
+            r.nest("/api", { mut r => r.nest("/v2", { mut r => r.on(MethodFilter.GET, "/users", info_nested) }) })
+        })
+        assert res.text() == "/api/v2"
+        let res = info_get("/api/doesnt-exist", { mut r => r.nest("/api", { mut r => r.fallback(info_nested) }) })
+        assert res.status == .Ok
+        assert res.text() == "/api"
+        assert info_get("/api/users", info_layered_app).headers.get("x-nested") == .Some("/api")
+        let res = info_get("/users", { mut r => r.on(MethodFilter.GET, "/users", info_nested) })
+        assert res.status == .InternalServerError
+        assert res.text() == "The matched route is not nested"
+    }
+}
+
+priv fn info_peer(c: ConnectInfo) -> str { "${c.addr}" }
+
+test "connect info: the peer address" {
+    provide { std.sys.Net.Live } {
+        let req = Request.new(.Get, "/")
+        req.peer = .Some(std.sys.SocketAddr.localhost(4242))
+        let res = oneshot(move req, { mut r => r.on(MethodFilter.GET, "/", info_peer) })?
+        assert res.status == .Ok
+        assert res.text().contains("4242")
+        assert info_get("/", { mut r => r.on(MethodFilter.GET, "/", info_peer) }).status == .InternalServerError
+    }
+}
+
+priv fn info_ask(headers: Vec<(str, str)>, app: (mut Router) -> ()) -> str needs { std.sys.Net } {
+    let req = Request.new(.Get, "/")
+    for (name, value) in headers { req.headers.append(name, value) }
+    let res = oneshot(move req, app) ?? Response.new(.InternalServerError)
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+priv fn info_host(headers: Vec<(str, str)>) -> str needs { std.sys.Net } {
+    info_ask(headers, { mut r => r.on(MethodFilter.GET, "/", { (h: Host) -> str => h.value.clone() }) })
+}
+
+priv fn info_scheme(headers: Vec<(str, str)>) -> str needs { std.sys.Net } {
+    info_ask(headers, { mut r => r.on(MethodFilter.GET, "/", { (s: Scheme) -> str => s.value.clone() }) })
+}
+
+test "host: headers and their order" {
+    provide { std.sys.Net.Live } {
+        assert info_host([("host", "some-domain:123")]) == "200 some-domain:123"
+        assert info_host([("x-forwarded-host", "some-domain:456")]) == "200 some-domain:456"
+        assert info_host([("x-forwarded-host", "some-domain:456"), ("host", "some-domain:123")]) == "200 some-domain:456"
+        assert info_host([]) == "400 No host found in request"
+    }
+}
+
+test "host: forwarded parsing" {
+    provide { std.sys.Net.Live } {
+        assert info_host([("forwarded", "host=192.0.2.60;proto=http;by=203.0.113.43"), ("host", "x")]) == "200 192.0.2.60"
+        assert info_host([("forwarded", "HOST=192.0.2.60;proto=http;by=203.0.113.43")]) == "200 192.0.2.60"
+        assert info_host([("forwarded", "host=\"[2001:db8:cafe::17]:4711\"")]) == "200 [2001:db8:cafe::17]:4711"
+        assert info_host([("forwarded", "host=192.0.2.60, host=127.0.0.1")]) == "200 192.0.2.60"
+        assert info_host([("forwarded", "host=192.0.2.60"), ("forwarded", "host=127.0.0.1")]) == "200 192.0.2.60"
+        assert info_host([("forwarded", "for=1.2.3.4, host=127.0.0.1"), ("host", "h")]) == "200 h"
+    }
+}
+
+test "scheme: forwarded and x-forwarded-proto" {
+    provide { std.sys.Net.Live } {
+        assert info_scheme([("forwarded", "host=192.0.2.60;proto=http;by=203.0.113.43")]) == "200 http"
+        assert info_scheme([("forwarded", "host=192.0.2.60;PROTO=https;by=203.0.113.43")]) == "200 https"
+        assert info_scheme([("forwarded", "proto=ftp, proto=https")]) == "200 ftp"
+        assert info_scheme([("forwarded", "proto=ftp"), ("forwarded", "proto=https")]) == "200 ftp"
+        assert info_scheme([("x-forwarded-proto", "https")]) == "200 https"
+        assert info_scheme([("x-forwarded-proto", "https"), ("forwarded", "proto=ftp")]) == "200 ftp"
+        assert info_scheme([]) == "400 No scheme found in request"
+    }
+}

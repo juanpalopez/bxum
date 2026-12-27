@@ -1,0 +1,134 @@
+namespace bxum
+
+@derive(Params)
+priv struct PathTestIds { a: u32, b: Option<u32>, c: str = "none" }
+
+priv fn path_test_app(mut r: Router) {
+    r.on(MethodFilter.GET, "/users/{id}", { (p: Path<i32>) -> str => "${p.value}" })
+    r.on(MethodFilter.POST, "/users/{id}", { (p: Path<Map<str, str>>) -> str => p.value.get_view("id") ?? "-" })
+    r.on2(MethodFilter.GET, "/twice/{id}", { (a: Path<i32>, b: Path<str>) -> str => "${a.value} ${b.value}" })
+    r.on(MethodFilter.GET, "/text/{key}", { (p: Path<str>) -> str => p.value.clone() })
+    r.on(MethodFilter.GET, "/foo/{*rest}", { (p: Path<str>) -> str => p.value.clone() })
+    r.on(MethodFilter.GET, "/bar/{*rest}", { (p: Path<Map<str, str>>) -> str => p.value.get_view("rest") ?? "-" })
+    r.on(MethodFilter.GET, "/method/{key}/", { (p: Path<str>) -> str => "[${p.value}]" })
+    r.on(MethodFilter.GET, "/end/{key}", { (p: Path<str>) -> str => "[${p.value}]" })
+    r.on(MethodFilter.GET, "/{key}/inner", { (p: Path<str>) -> str => "[${p.value}]" })
+    r.on(MethodFilter.GET, "/two/{a}/{b}", { (p: Path<str>) -> str => p.value.clone() })
+    r.on(MethodFilter.GET, "/tuple/{a}/{b}/{c}", { (p: Path<(str, str)>) -> str => p.value.0.clone() })
+    r.on(MethodFilter.GET, "/one/{a}", { (p: Path<(str, str)>) -> str => p.value.0.clone() })
+    r.on(MethodFilter.GET, "/vec/{a}/{b}", { (p: Path<Vec<(str, str)>>) -> str =>
+        std.text.join([ "${n}=${v}" for (n, v) in p.value ], " ")
+    })
+    r.on(MethodFilter.GET, "/f{o}o/b{a}r", { (p: Path<Vec<(str, str)>>) -> str =>
+        std.text.join([ "${n}=${v}" for (n, v) in p.value ], " ")
+    })
+    r.on(MethodFilter.GET, "/triple/{a}/{b}/{c}", { (p: Path<(i32, bool, str)>) -> str => "${p.value.0} ${p.value.1} ${p.value.2}" })
+    r.on(MethodFilter.GET, "/raw/{a}/{b}/{c}", { (p: RawPathParams) -> str =>
+        std.text.join([ "${q.name}=${q.value}" for q in p.pairs ], " ")
+    })
+    r.on(MethodFilter.GET, "/resources/{res}", { (p: Path<std.Uuid>) -> str => p.value.text() })
+    r.on(MethodFilter.GET, "/resources/{res}/sub/{sub}", { (p: Path<(std.Uuid, std.Uuid)>) -> str => p.value.1.text() })
+    r.on(MethodFilter.GET, "/u8/{n}", { (p: Path<u8>) -> str => "${p.value}" })
+    r.on(MethodFilter.GET, "/u64/{n}", { (p: Path<u64>) -> str => "${p.value}" })
+    r.on(MethodFilter.GET, "/at/{a}/{b}", { (p: Path<(bool, u32)>) -> str => "${p.value.1}" })
+    r.on(MethodFilter.GET, "/ids/{a}/{b}", { (p: Path<PathTestIds>) -> str => "${p.value.a} ${p.value.b ?? 0} ${p.value.c}" })
+    r.on(MethodFilter.GET, "/ids/{a}", { (p: Path<PathTestIds>) -> str => "${p.value.a} ${p.value.b ?? 0} ${p.value.c}" })
+    r.on(MethodFilter.GET, "/miss/{b}", { (p: Path<PathTestIds>) -> str => "${p.value.a}" })
+    r.on(MethodFilter.GET, "/none", { (p: Path<str>) -> str => p.value.clone() })
+    r.on(MethodFilter.GET, "/maybe", { (p: Option<Path<str>>) -> str => if p is .Some(v) { v.value.clone() } else { "no path" } })
+    r.on(MethodFilter.GET, "/maybe/{x}", { (p: Option<Path<u8>>) -> str => if p is .Some(v) { "${v.value}" } else { "not a u8" } })
+    r.on(MethodFilter.GET, "/raw-none", { (p: Result<RawPathParams, Rejection>) -> str => if p is .Err(e) { "${e.status().as_u16()} ${e.message}" } else { "-" } })
+}
+
+priv fn path_test_get(target: str) -> str needs { std.sys.Net } {
+    match try oneshot(Request.new(.Get, target), { mut r => path_test_app(mut r) }) {
+        .Ok(res) => "${res.status.as_u16()} ${res.text()}",
+        .Err(e) => "$e",
+    }
+}
+
+test "path: extracting url params, into a scalar and a map" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/users/42") == "200 42"
+        let res = oneshot(Request.new(.Post, "/users/1337"), { mut r => path_test_app(mut r) })?
+        assert res.text() == "1337"
+        assert path_test_get("/twice/42") == "200 42 42"
+    }
+}
+
+test "path: captures are percent-decoded, a plus stays" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/text/one%20two") == "200 one two"
+        assert path_test_get("/text/a+b") == "200 a+b"
+        assert path_test_get("/text/%E2%9C%93") == "200 ✓"
+        // As the percent-encoding crate does, an escape that is not two hex digits stays.
+        assert path_test_get("/text/%zz") == "200 %zz"
+        assert path_test_get("/text/50%") == "200 50%"
+        assert path_test_get("/text/%2") == "200 %2"
+        assert path_test_get("/text/%ff") == "400 Invalid URL: Invalid UTF-8 in `key`"
+        assert path_test_get("/raw/%ff/b/c") == "400 Invalid UTF-8 in `a`"
+    }
+}
+
+test "path: wildcards and trailing slashes" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/foo/bar/baz") == "200 bar/baz"
+        assert path_test_get("/bar/baz/qux") == "200 baz/qux"
+        assert path_test_get("/method/abc/") == "200 [abc]"
+        assert path_test_get("/method/abc") == "404 "
+        assert path_test_get("/end/abc") == "200 [abc]"
+        assert path_test_get("/end/abc/") == "404 "
+        assert path_test_get("/abc/inner") == "200 [abc]"
+    }
+}
+
+test "path: the number of captures must match" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/two/a/b") == "400 Wrong number of path arguments for `Path`. Expected 1 but got 2. Note that multiple parameters must be extracted with a tuple `Path<(_, _)>` or a struct `Path<YourParams>`"
+        assert path_test_get("/tuple/a/b/c") == "400 Wrong number of path arguments for `Path`. Expected 2 but got 3"
+        assert path_test_get("/one/1") == "400 Wrong number of path arguments for `Path`. Expected 2 but got 1"
+    }
+}
+
+test "path: tuples, pairs and raw params" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/vec/foo/bar") == "200 a=foo b=bar"
+        assert path_test_get("/f0o/b4r") == "200 o=0 a=4"
+        assert path_test_get("/triple/1/true/abc") == "200 1 true abc"
+        assert path_test_get("/raw/foo/bar/baz") == "200 a=foo b=bar c=baz"
+        assert path_test_get("/raw/one%20two/b/c") == "200 a=one two b=b c=c"
+    }
+}
+
+test "path: parse errors name the value and the type" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/resources/123123-123-123123") == "400 Invalid URL: Cannot parse `res` with value `123123-123-123123`: UUID parsing failed: invalid group count: expected 5, found 3"
+        assert path_test_get("/resources/456456-123-456456/sub/123") == "400 Invalid URL: Cannot parse `res` with value `456456-123-456456`: UUID parsing failed: invalid group count: expected 5, found 3"
+        assert path_test_get("/resources/67e55044-10b1-426f-9247-bb680e5fe0c8") == "200 67e55044-10b1-426f-9247-bb680e5fe0c8"
+        assert path_test_get("/users/abc") == "400 Invalid URL: Cannot parse `abc` to a `i32`"
+        assert path_test_get("/u8/255") == "200 255"
+        assert path_test_get("/u8/256") == "400 Invalid URL: Cannot parse `256` to a `u8`"
+        assert path_test_get("/u64/-1") == "400 Invalid URL: Cannot parse `-1` to a `u64`"
+        assert path_test_get("/u64/18446744073709551616") == "400 Invalid URL: Cannot parse `18446744073709551616` to a `u64`"
+        assert path_test_get("/at/false/true") == "400 Invalid URL: Cannot parse value at index 1 with value `true` to a `u32`"
+    }
+}
+
+test "path: a derived struct reads captures by name" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/ids/1/2") == "200 1 2 none"
+        assert path_test_get("/ids/7") == "200 7 0 none"
+        assert path_test_get("/ids/x/2") == "400 Invalid URL: Cannot parse `a` with value `x` to a `u32`"
+        assert path_test_get("/miss/1") == "400 Invalid URL: missing field `a`"
+    }
+}
+
+test "path: a route without captures has no path params" {
+    provide { std.sys.Net.Live } {
+        assert path_test_get("/none") == "500 No paths parameters found for matched route"
+        assert path_test_get("/maybe") == "200 no path"
+        assert path_test_get("/maybe/7") == "200 7"
+        assert path_test_get("/maybe/700") == "200 not a u8"
+        assert path_test_get("/raw-none") == "200 500 No paths parameters found for matched route"
+    }
+}

@@ -1,0 +1,64 @@
+/// Why an extractor turned a request away.
+namespace bxum
+
+/// The kinds of rejection `bxum` makes. The kind fixes the status; the message says more.
+@derive(Copy, Eq, Show)
+pub enum RejectionKind {
+    // Path
+    MissingPathParams, InvalidPathParams,
+    // Query and Form
+    InvalidQuery, InvalidForm, InvalidFormContentType,
+    // Json
+    JsonSyntax, JsonData, MissingJsonContentType,
+    // Body
+    BodyTooLarge, BodyTaken, InvalidUtf8,
+    // Multipart
+    InvalidMultipart, InvalidBoundary,
+    // Headers, cookies and hosts
+    MissingHeader, InvalidHeader, MissingHost,
+    // What the server or a middleware should have set
+    MissingExtension, MissingMatchedPath, MissingNestedPath, MissingConnectInfo,
+    // Upgrades
+    NotUpgradable,
+    /// An extractor of the program's own, with its own status.
+    Custom { status: StatusCode },
+}
+
+/// What an extractor fails with. It answers as plain text, unless a `response` was given.
+pub struct Rejection {
+    pub kind: RejectionKind,
+    pub message: str,
+    pub response: Option<Response> = .None,
+}
+
+pub fn Rejection.new(kind: RejectionKind, message: str) -> Rejection { Rejection { kind, message: message.clone() } }
+
+/// Rejects with a response the extractor made itself.
+pub fn Rejection.with<R: IntoResponse>(move reply: R) -> Rejection {
+    let response = reply.into_response()
+    Rejection { kind: .Custom { status: response.status }, message: "", response: .Some(response) }
+}
+
+pub fn Rejection.status(r: Rejection) -> StatusCode {
+    match r.kind {
+        .MissingPathParams | .MissingExtension | .MissingMatchedPath | .MissingNestedPath
+        | .MissingConnectInfo | .BodyTaken => .InternalServerError,
+        .InvalidPathParams | .InvalidQuery | .JsonSyntax | .InvalidUtf8 | .InvalidMultipart | .InvalidBoundary
+        | .MissingHeader | .InvalidHeader | .MissingHost => .BadRequest,
+        .InvalidForm | .JsonData => .UnprocessableEntity,
+        .InvalidFormContentType | .MissingJsonContentType => .UnsupportedMediaType,
+        .BodyTooLarge => .PayloadTooLarge,
+        .NotUpgradable => .UpgradeRequired,
+        .Custom { status } => status,
+    }
+}
+
+impl IntoResponse for Rejection {
+    fn into_response(move x: Rejection) -> Response {
+        let status = x.status()
+        match move x.response {
+            .Some(r) => r,
+            .None => IntoResponse.into_response((status, x.message.clone())),
+        }
+    }
+}

@@ -1,0 +1,122 @@
+/// A small WebSocket client over a connected socket, for tests and examples.
+namespace bxum
+
+/// The client end of a WebSocket connection. Every frame it sends is masked with four fresh bytes
+/// from `std.sys.Random`, as RFC 6455 asks of clients.
+pub linear struct WebSocketClient { priv ws: WebSocket }
+
+/// The longest response head [[WebSocketClient.handshake]] reads.
+priv const CLIENT_HEAD_LIMIT: u64 = 16_384
+
+/// Opens a WebSocket on the connected socket `fd`: asks for `path` on `host`, offering
+/// `protocols`, and checks the server's answer. Closes `fd` when the handshake fails.
+pub fn WebSocketClient.handshake(move fd: std.os.Fd, host: str, path: str, protocols: [str]) -> WebSocketClient
+    needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    match try client_handshake(fd, host, path, protocols) {
+        .Ok((protocol, inbox)) => {
+            let ws = WebSocket { wire: Wire.of_socket(move fd, move inbox), reader: FrameReader.new(.Client), protocol, role: .Client }
+            WebSocketClient { ws }
+        },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        },
+    }
+}
+
+/// Sends the handshake request on `fd` and reads the answer: the chosen subprotocol, and the
+/// bytes that came after the head.
+priv fn client_handshake(fd: std.os.Fd, host: str, path: str, protocols: [str]) -> (Option<str>, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    let key = std.enc.base64_str(random_bytes(16)?, .Standard)
+    let req = "GET $path HTTP/1.1\r\nhost: $host\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-key: $key\r\nsec-websocket-version: 13\r\n"
+    if !protocols.is_empty() {
+        req.push("sec-websocket-protocol: ")
+        for i in 0..protocols.len() {
+            if i > 0 { req.push(", ") }
+            req.push(protocols[i])
+        }
+        req.push("\r\n")
+    }
+    req.push("\r\n")
+    if (try std.sys.Net.send(fd, req)) is .Err(_) { fail WebSocketError.Io }
+    let buf = std.bytes.Bytes.new()
+    let end = loop {
+        let at = std.bytes.find(buf, 0, buf.len(), "\r\n\r\n")
+        if at < buf.len() { break at }
+        if buf.len() > CLIENT_HEAD_LIMIT { fail protocol_error("response head too long") }
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4096) ?? 0
+        if n == 0 { fail protocol_error("connection closed during the handshake") }
+    }
+    let head = std.text.from_utf8_slice(buf.view_range(0, end)) ?? fail protocol_error("response head is not UTF-8")
+    let lines = head.split("\r\n")
+    if !lines[0].starts_with("HTTP/1.1 101 ") { fail .Protocol { reason: "handshake refused: ${lines[0]}" } }
+    let is_upgrade = false
+    let is_websocket = false
+    let is_accepted = false
+    let protocol: Option<str> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { fail protocol_error("response header without a colon") }
+        let name: view str = line[0..colon]
+        let value = line[colon + 1..].trim()
+        if std.text.eq_ignore_ascii_case(name, "connection") { is_upgrade = is_upgrade || has_token_in(value, "upgrade") }
+        if std.text.eq_ignore_ascii_case(name, "upgrade") { is_websocket = std.text.eq_ignore_ascii_case(value, "websocket") }
+        if std.text.eq_ignore_ascii_case(name, "sec-websocket-accept") { is_accepted = value == accept_key(key) }
+        if std.text.eq_ignore_ascii_case(name, "sec-websocket-protocol") {
+            let offered = false
+            for p in protocols { offered = offered || p == value }
+            if !offered { fail protocol_error("the server chose a subprotocol that was not offered") }
+            protocol = .Some(value)
+        }
+    }
+    if !is_upgrade || !is_websocket { fail protocol_error("the server did not upgrade to websocket") }
+    if !is_accepted { fail protocol_error("wrong sec-websocket-accept") }
+    buf.consume(end + 4)
+    (protocol, buf)
+}
+
+/// Whether the comma-separated `list` holds `token`, in any case.
+priv fn has_token_in(list: str, token: str) -> bool {
+    for t in tokens(list) { if std.text.eq_ignore_ascii_case(t, token) { return true } }
+    false
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { WebSocketError } {
+    std.sys.Random.bytes(n) ?? fail WebSocketError.Io
+}
+
+/// Draws the mask of the frames the next call may send.
+priv fn WebSocketClient.fresh_mask(mut c: WebSocketClient) needs { std.sys.Random } fails { WebSocketError } {
+    let b = random_bytes(4)?
+    c.ws.mask = [b[0], b[1], b[2], b[3]]
+}
+
+/// The subprotocol the server chose.
+pub fn WebSocketClient.protocol(c: WebSocketClient) -> Option<view str> { c.ws.protocol() }
+
+/// Sends `message`, masked.
+pub fn WebSocketClient.send(mut c: WebSocketClient, message: Message) needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    c.fresh_mask()?
+    c.ws.send(message)?
+}
+
+/// The next message, as [[WebSocket.recv]] gives it.
+pub fn WebSocketClient.recv(mut c: WebSocketClient) -> Option<Message> needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    c.fresh_mask()?
+    c.ws.recv()?
+}
+
+/// Starts the close handshake, as [[WebSocket.close]] does.
+pub fn WebSocketClient.close(mut c: WebSocketClient, frame: Option<CloseFrame>) needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    c.fresh_mask()?
+    c.ws.close(frame)?
+}
+
+/// Closes the socket.
+pub fn WebSocketClient.disconnect(move c: WebSocketClient) needs { std.sys.Net } {
+    let WebSocketClient { ws } = move c
+    let WebSocket { wire, .. } = move ws
+    wire.close()
+}

@@ -1,0 +1,456 @@
+namespace bxum
+
+// Ports of axum/src/routing/tests/mod.rs, and the helpers the other routing test files share.
+
+/// `status body`, then ` allow=..` when the answer has an `Allow` header, or the error that
+/// refused the app.
+priv fn routing_ask(method: Method, target: str, app: (mut Router) -> ()) -> str needs { std.sys.Net } {
+    routing_send(Request.new(method, target), { mut r => app(mut r) })
+}
+
+priv fn routing_send(move req: Request, app: (mut Router) -> ()) -> str needs { std.sys.Net } {
+    match try oneshot(move req, { mut r => app(mut r) }) {
+        .Ok(res) => {
+            let out = "${res.status.as_u16()} ${res.text()}"
+            if res.headers.get("allow") is .Some(a) { out.push(" allow=$a") }
+            out
+        },
+        .Err(e) => "$e",
+    }
+}
+
+/// The error that refuses `app`, if any.
+priv fn routing_error(app: (mut Router) -> ()) -> Option<RouteError> {
+    match try RouteTable.build(app) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// The captures a handler sees: `a=1 b=2`.
+priv fn routing_params(req: Request) -> str {
+    let out = ""
+    for p in req.path_params() {
+        if !out.is_empty() { out.push(" ") }
+        out.push("${p.name}=${p.value}")
+    }
+    out
+}
+
+/// The body of a request as text.
+priv struct RoutingBody { text: str }
+
+impl FromRequest for RoutingBody {
+    fn from_request(mut req: Request) -> RoutingBody fails { Rejection } {
+        let bytes = req.take_body()?
+        RoutingBody { text: std.text.from_utf8_lossy(bytes) }
+    }
+}
+
+priv fn routing_hello_app(mut r: Router) {
+    r.get0("/", { => "Hello, World!" })
+    r.post0("/", { => "foo" })
+    r.post0("/users", { => "users#create" })
+}
+
+test "hello world" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", routing_hello_app) == "200 Hello, World!"
+        assert routing_ask(.Post, "/", routing_hello_app) == "200 foo"
+        assert routing_ask(.Post, "/users", routing_hello_app) == "200 users#create"
+    }
+}
+
+priv fn routing_users_app(mut r: Router) {
+    r.get0("/users", { => "users#index" })
+    r.post0("/users", { => "users#create" })
+    r.get0("/users/{id}", { => "users#show" })
+    r.get0("/users/{id}/action", { => "users#action" })
+}
+
+test "routing" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", routing_users_app) == "404 "
+        assert routing_ask(.Get, "/users", routing_users_app) == "200 users#index"
+        assert routing_ask(.Post, "/users", routing_users_app) == "200 users#create"
+        assert routing_ask(.Get, "/users/1", routing_users_app) == "200 users#show"
+        assert routing_ask(.Get, "/users/1/action", routing_users_app) == "200 users#action"
+    }
+}
+
+priv fn routing_filter_app(mut r: Router) {
+    r.on0(MethodFilter.GET, "/", { => "hi from GET" })
+    r.on0(MethodFilter.POST, "/", { => "hi from POST" })
+    r.on0(MethodFilter.GET.or(MethodFilter.POST), "/both", { => "both" })
+}
+
+test "on with method filters" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", routing_filter_app) == "200 hi from GET"
+        assert routing_ask(.Post, "/", routing_filter_app) == "200 hi from POST"
+        assert routing_ask(.Get, "/both", routing_filter_app) == "200 both"
+        assert routing_ask(.Post, "/both", routing_filter_app) == "200 both"
+        assert routing_ask(.Put, "/both", routing_filter_app) == "405  allow=GET,HEAD,POST"
+    }
+}
+
+priv fn routing_wrong_method_app(mut r: Router) {
+    r.get0("/", { => () })
+    r.post0("/", { => () })
+    r.patch0("/foo", { => () })
+}
+
+test "wrong method answers 405 with Allow" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Patch, "/", routing_wrong_method_app) == "405  allow=GET,HEAD,POST"
+        assert routing_ask(.Patch, "/foo", routing_wrong_method_app) == "200 "
+        assert routing_ask(.Post, "/foo", routing_wrong_method_app) == "405  allow=PATCH"
+        assert routing_ask(.Get, "/bar", routing_wrong_method_app) == "404 "
+        assert routing_ask(.Other { name: "BREW" }, "/foo", routing_wrong_method_app) == "405  allow=PATCH"
+    }
+}
+
+test "a wildcard handler sees the whole uri" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.get("/api/{*rest}", { (req: Request) -> str => "${req.uri.path} ${routing_params(req)}" }) }
+        assert routing_ask(.Get, "/api/foo/bar", { mut r => app(mut r) }) == "200 /api/foo/bar rest=foo/bar"
+    }
+}
+
+test "trailing slashes are part of the path" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/foo/", { mut r => r.get0("/foo", { => () }) }) == "404 "
+        assert routing_ask(.Get, "/foo", { mut r => r.get0("/foo", { => () }) }) == "200 "
+        assert routing_ask(.Get, "/foo", { mut r => r.get0("/foo/", { => () }) }) == "404 "
+        let both: fn(mut Router) -> () = { mut r =>
+            r.get0("/foo", { => "without tsr" })
+            r.get0("/foo/", { => "with tsr" })
+        }
+        assert routing_ask(.Get, "/foo/", { mut r => both(mut r) }) == "200 with tsr"
+        assert routing_ask(.Get, "/foo", { mut r => both(mut r) }) == "200 without tsr"
+    }
+}
+
+test "a wildcard does not match just a trailing slash" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.get("/x/{*path}", routing_params) }
+        assert routing_ask(.Get, "/x", { mut r => app(mut r) }) == "404 "
+        assert routing_ask(.Get, "/x/", { mut r => app(mut r) }) == "404 "
+        assert routing_ask(.Get, "/x/foo/bar", { mut r => app(mut r) }) == "200 path=foo/bar"
+    }
+}
+
+priv fn routing_wildcard_app(mut r: Router) {
+    r.get0("/{*key}", { => "root" })
+    r.get0("/x/{*key}", { => "x" })
+    r.fallback0({ => "fallback" })
+}
+
+test "what matches a wildcard" {
+    provide { std.sys.Net.Live } {
+        for (path, want) in [
+            ("/", "fallback"), ("/a", "root"), ("/a/", "root"), ("/a/b", "root"), ("/a/b/", "root"),
+            ("/x", "root"), ("/x/", "root"), ("/x/a", "x"), ("/x/a/", "x"), ("/x/a/b", "x"), ("/x/a/b/", "x"),
+        ] {
+            assert routing_ask(.Get, path, routing_wildcard_app) == "200 $want"
+        }
+    }
+}
+
+priv fn routing_affix_app(mut r: Router) {
+    r.get0("/{picture}.png", { => "picture" })
+    r.get0("/{picture}.txt", { => "text" })
+    r.get0("/logo.svg", { => "logo" })
+    r.get0("/new-{id}", { => "new" })
+    r.get0("/old-{id}", { => "old" })
+    r.get0("/any", { => "any" })
+    r.get0("/start-{regex}-end", { => "regex" })
+    r.fallback0({ => "fallback" })
+}
+
+test "captures with text around them" {
+    provide { std.sys.Net.Live } {
+        for (path, want) in [
+            ("/", "fallback"), ("/a/b.png", "fallback"), ("/a.png/", "fallback"), ("//a.png", "fallback"),
+            // An empty capture is no match.
+            ("/.png", "fallback"), ("/..png", "picture"), ("/a.png", "picture"), ("/b.png", "picture"),
+            ("/.txt", "fallback"), ("/..txt", "text"), ("/a.txt", "text"), ("/logo.svg", "logo"),
+            ("/a/new-1", "fallback"), ("/new-1/", "fallback"), ("//new-1/", "fallback"), ("/new-", "fallback"),
+            ("/new-1", "new"), ("/old-", "fallback"), ("/old-1", "old"), ("/any", "any"),
+            ("/start--end", "fallback"), ("/start-regex-end", "regex"), ("/foo/start-regex-end", "fallback"),
+        ] {
+            assert routing_ask(.Get, path, routing_affix_app) == "200 $want"
+        }
+    }
+}
+
+priv fn routing_nested_affix_app(mut r: Router) {
+    r.get0("/{a}/a", { => "a" })
+    r.get0("/{b}/b", { => "b" })
+    r.get0("/a{c}c/a", { => "c" })
+    r.get0("/a{d}c/{*anything}", { => "d" })
+    r.fallback0({ => "fallback" })
+}
+
+test "captures with text around them back up" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/ac/a", routing_nested_affix_app) == "200 a"
+        assert routing_ask(.Get, "/ac/b", routing_nested_affix_app) == "200 b"
+        assert routing_ask(.Get, "/abc/a", routing_nested_affix_app) == "200 c"
+        assert routing_ask(.Get, "/abc/b", routing_nested_affix_app) == "200 d"
+    }
+}
+
+priv fn routing_two_affixes_app(mut r: Router) {
+    r.get0("/foo-{wild}", { => "prefix" })
+    r.get0("/foo", { => "foo" })
+    r.get0("/{wild}", { => "bare" })
+    r.get0("/{wild}-bar", { => "suffix" })
+}
+
+// axum refuses the last route; bxum takes it, and the route named first wins where both match.
+test "captures with as much text around them are tried in order" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/foo-bar", routing_two_affixes_app) == "200 prefix"
+        assert routing_ask(.Get, "/x-bar", routing_two_affixes_app) == "200 suffix"
+        assert routing_ask(.Get, "/foo", routing_two_affixes_app) == "200 foo"
+        assert routing_ask(.Get, "/x", routing_two_affixes_app) == "200 bare"
+    }
+}
+
+test "fallbacks beside wildcards and the root" {
+    provide { std.sys.Net.Live } {
+        // axum refuses a fallback and `/{*wild}` together; bxum keeps fallbacks apart from routes.
+        let wild: fn(mut Router) -> () = { mut r =>
+            r.fallback0({ => "fallback" })
+            r.get0("/{*wild}", { => "wildcard" })
+        }
+        assert routing_ask(.Get, "/", { mut r => wild(mut r) }) == "200 fallback"
+        assert routing_ask(.Get, "/x", { mut r => wild(mut r) }) == "200 wildcard"
+        let root: fn(mut Router) -> () = { mut r =>
+            r.fallback0({ => "fallback" })
+            r.get0("/", { => "root" })
+        }
+        assert routing_ask(.Get, "/", { mut r => root(mut r) }) == "200 root"
+        assert routing_ask(.Get, "/x", { mut r => root(mut r) }) == "200 fallback"
+    }
+}
+
+test "two fallbacks for one prefix are refused" {
+    // axum keeps the first one; bxum refuses the app, as it does two handlers for one route.
+    let twice = routing_error({ mut r =>
+        r.fallback0({ => "fallback1" })
+        r.fallback0({ => "fallback2" })
+    })
+    assert twice is .Some(.Overlap { .. })
+    let merged = routing_error({ mut r =>
+        r.fallback0({ => () })
+        routing_only_fallback(mut r)
+    })
+    assert merged is .Some(.Overlap { .. })
+}
+
+priv fn routing_only_fallback(mut r: Router) { r.fallback0({ => () }) }
+
+test "literal segments win over captures" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.get("/{key}", { (req: Request) -> str => "dynamic: ${routing_params(req)}" })
+            r.get0("/foo", { => "static" })
+        }
+        assert routing_ask(.Get, "/bar", { mut r => app(mut r) }) == "200 dynamic: key=bar"
+        assert routing_ask(.Get, "/foo", { mut r => app(mut r) }) == "200 static"
+    }
+}
+
+test "routes must start with a slash" {
+    assert routing_error({ mut r => r.get0("", { => () }) }) is .Some(.BadPattern { .. })
+    assert routing_error({ mut r => r.get0(":foo", { => () }) }) is .Some(.BadPattern { .. })
+    assert routing_error({ mut r => r.nest("/a", { mut r => r.get0("", { => () }) }) }) is .Some(.BadPattern { .. })
+}
+
+test "overlapping method routes are refused" {
+    let twice = routing_error({ mut r =>
+        r.get0("/foo/bar", { => () })
+        r.get0("/foo/bar", { => () })
+    })
+    assert twice == .Some(.Overlap { pattern: "/foo/bar", methods: "GET" })
+    let merged = routing_error({ mut r =>
+        routing_foo_bar(mut r)
+        routing_foo_bar(mut r)
+    })
+    assert merged == .Some(.Overlap { pattern: "/foo/bar", methods: "GET" })
+    let any_twice = routing_error({ mut r =>
+        r.any0("/", { => () })
+        r.any0("/", { => () })
+    })
+    assert any_twice is .Some(.Overlap { .. })
+    assert routing_error({ mut r =>
+        r.get0("/", { => () })
+        r.head0("/", { => () })
+        r.any0("/", { => () })
+    }) is .None
+}
+
+priv fn routing_foo_bar(mut r: Router) { r.get0("/foo/bar", { => () }) }
+
+priv fn routing_get_only(mut r: Router) { r.get0("/", { => "GET" }) }
+
+priv fn routing_post_only(mut r: Router) { r.post0("/", { => "POST" }) }
+
+test "routes for one path from different functions" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            routing_get_only(mut r)
+            routing_post_only(mut r)
+        }
+        assert routing_ask(.Get, "/", { mut r => app(mut r) }) == "200 GET"
+        assert routing_ask(.Post, "/", { mut r => app(mut r) }) == "200 POST"
+        assert routing_ask(.Put, "/", { mut r => app(mut r) }) == "405  allow=GET,HEAD,POST"
+    }
+}
+
+test "HEAD gets the GET answer without its body" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.get0("/", { => routing_with_headers([("x-some-header", "foobar")], "you shouldn't see this") })
+            r.fallback0({ => "foo" })
+        }
+        let res = oneshot(Request.new(.Head, "/"), { mut r => app(mut r) })?
+        assert res.status == .Ok
+        assert res.headers.get("x-some-header") == .Some("foobar")
+        assert res.bytes().is_empty()
+        let miss = oneshot(Request.new(.Head, "/nope"), { mut r => app(mut r) })?
+        assert miss.status == .Ok
+        assert miss.bytes().is_empty()
+    }
+}
+
+priv fn routing_limits_app(mut r: Router) {
+    r.body_limit(2, { mut r => r.post("/limit1", { (b: RoutingBody) -> str => b.text.clone() }) })
+    r.body_limit(10, { mut r => r.post("/limit2", { (b: RoutingBody) -> str => b.text.clone() }) })
+    r.post("/default", { (b: RoutingBody) -> str => "${b.text.len()}" })
+}
+
+/// A tuple answer with header fields, as handlers write `([(name, value)], body)`.
+priv fn routing_with_headers(fields: [(str, str)], body: str) -> (Vec<(str, str)>, str) {
+    ([(f.0.clone(), f.1.clone()) for f in fields], body.clone())
+}
+
+priv fn routing_post_bytes(target: str, size: u64) -> str needs { std.sys.Net } {
+    let req = Request.new(.Post, target).with_body(Vec.filled(size, 97u8))
+    routing_send(move req, routing_limits_app)
+}
+
+
+
+test "body limits per route" {
+    provide { std.sys.Net.Live } {
+        assert routing_post_bytes("/limit1", 2) == "200 aa"
+        assert routing_post_bytes("/limit1", 10) == "413 Failed to buffer the request body: length limit exceeded"
+        assert routing_post_bytes("/limit2", 2) == "200 aa"
+        assert routing_post_bytes("/limit2", 10) == "200 aaaaaaaaaa"
+        assert routing_post_bytes("/limit2", 12).starts_with("413 ")
+        assert routing_post_bytes("/default", 12) == "200 12"
+        assert routing_post_bytes("/default", DEFAULT_BODY_LIMIT) == "200 2097152"
+        assert routing_post_bytes("/default", 3_000_000).starts_with("413 ")
+    }
+}
+
+priv struct RoutingState { value: i64, inner: RoutingInner }
+
+priv struct RoutingInner { value: i64 }
+
+test "handlers borrow the app's state" {
+    provide { std.sys.Net.Live } {
+        let state = RoutingState { value: 1, inner: RoutingInner { value: 2 } }
+        assert routing_ask(.Get, "/", { mut r => r.get0("/", { => "${state.value} ${state.inner.value}" }) }) == "200 1 2"
+    }
+}
+
+test "CONNECT reaches fallbacks" {
+    provide { std.sys.Net.Live } {
+        let custom: fn(mut Router) -> () = { mut r => r.fallback0({ => (StatusCode.NotFound, "custom fallback") }) }
+        assert routing_ask(.Connect, "example.com:443", { mut r => custom(mut r) }) == "404 custom fallback"
+        assert routing_ask(.Connect, "example.com:443", { mut _r => () }) == "404 "
+    }
+}
+
+test "a successful CONNECT answer drops its body and framing headers" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.fallback0({ => routing_with_headers([("content-length", "5"), ("transfer-encoding", "chunked")], "hello") })
+        }
+        let res = oneshot(Request.new(.Connect, "example.com:443"), { mut r => app(mut r) })?
+        assert res.status == .Ok
+        assert res.headers.get("content-length") is .None
+        assert res.headers.get("transfer-encoding") is .None
+        assert res.bytes().is_empty()
+    }
+}
+
+test "a handler may return any response" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.post0("/things", { => (StatusCode.Created, "thing created") }) }
+        assert routing_ask(.Post, "/things", { mut r => app(mut r) }) == "201 thing created"
+    }
+}
+
+priv fn routing_encoded_app(mut r: Router) {
+    r.get0("/caf%C3%A9", { => "encoded" })
+    r.get0("/café", { => "raw" })
+    r.get("/files/{name}", routing_params)
+    r.get("/tail/{*rest}", routing_params)
+}
+
+test "paths and captures stay percent-encoded" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/caf%C3%A9", routing_encoded_app) == "200 encoded"
+        assert routing_ask(.Get, "/café", routing_encoded_app) == "200 raw"
+        assert routing_ask(.Get, "/caf%c3%a9", routing_encoded_app) == "404 "
+        assert routing_ask(.Get, "/files/a%2Fb", routing_encoded_app) == "200 name=a%2Fb"
+        assert routing_ask(.Get, "/files/a%20b", routing_encoded_app) == "200 name=a%20b"
+        assert routing_ask(.Get, "/files%2Fx", routing_encoded_app) == "404 "
+        assert routing_ask(.Get, "/tail/%2F/x", routing_encoded_app) == "200 rest=%2F/x"
+    }
+}
+
+// axum's `captures_match_empty_*` tests (extract/path/mod.rs) only check for an empty body, which
+// its 404 has: matchit 0.9.2 never matches a capture to an empty segment.
+test "captures never match an empty segment" {
+    provide { std.sys.Net.Live } {
+        let inner: fn(mut Router) -> () = { mut r => r.get("/{key}/method", routing_params) }
+        assert routing_ask(.Get, "/abc/method", { mut r => inner(mut r) }) == "200 key=abc"
+        assert routing_ask(.Get, "//method", { mut r => inner(mut r) }) == "404 "
+        let near_end: fn(mut Router) -> () = { mut r => r.get("/method/{key}/", routing_params) }
+        assert routing_ask(.Get, "/method/abc", { mut r => near_end(mut r) }) == "404 "
+        assert routing_ask(.Get, "/method/abc/", { mut r => near_end(mut r) }) == "200 key=abc"
+        assert routing_ask(.Get, "/method//", { mut r => near_end(mut r) }) == "404 "
+        let trailing: fn(mut Router) -> () = { mut r => r.get("/method/{key}", routing_params) }
+        assert routing_ask(.Get, "/method/abc/", { mut r => trailing(mut r) }) == "404 "
+        assert routing_ask(.Get, "/method/abc", { mut r => trailing(mut r) }) == "200 key=abc"
+        assert routing_ask(.Get, "/method/", { mut r => trailing(mut r) }) == "404 "
+        assert routing_ask(.Get, "/method", { mut r => trailing(mut r) }) == "404 "
+        let root: fn(mut Router) -> () = { mut r => r.get("/{key}", routing_params) }
+        assert routing_ask(.Get, "/", { mut r => root(mut r) }) == "404 "
+        assert routing_ask(.Get, "/foo", { mut r => root(mut r) }) == "200 key=foo"
+    }
+}
+priv fn routing_slashes_app(mut r: Router) {
+    r.get("/a/{x}/b", routing_params)
+    r.get0("/a//c", { => "double" })
+    r.get("/{x}", routing_params)
+    r.get("/w/{*rest}", routing_params)
+}
+
+test "empty segments and double slashes" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/a//b", routing_slashes_app) == "404 "
+        assert routing_ask(.Get, "/a//c", routing_slashes_app) == "200 double"
+        assert routing_ask(.Get, "/a/c", routing_slashes_app) == "404 "
+        assert routing_ask(.Get, "/a", routing_slashes_app) == "200 x=a"
+        assert routing_ask(.Get, "//", routing_slashes_app) == "404 "
+        assert routing_ask(.Get, "//a", routing_slashes_app) == "404 "
+        assert routing_ask(.Get, "/w//", routing_slashes_app) == "200 rest=/"
+        assert routing_ask(.Get, "/w/a//b/", routing_slashes_app) == "200 rest=a//b/"
+        assert routing_ask(.Get, "", routing_slashes_app) == "404 "
+        assert routing_ask(.Get, "?q=1", routing_slashes_app) == "404 "
+    }
+}

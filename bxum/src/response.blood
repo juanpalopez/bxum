@@ -1,0 +1,128 @@
+/// Responses, and the types a handler may return in place of one.
+namespace bxum
+
+/// What the server sends after the head.
+pub enum Body {
+    Empty,
+    Bytes { bytes: Vec<u8> },
+    /// Bytes `from..from + len` of a file, sent with the kernel's `sendfile` where it can be.
+    File { path: str, from: u64, len: u64 },
+    /// Written by the streaming handler of the matched route (see [[Router.stream]]).
+    Stream,
+}
+
+pub struct Response {
+    pub status: StatusCode = .Ok,
+    pub headers: HeaderMap = HeaderMap {},
+    pub body: Body = Body.Empty,
+}
+
+pub fn Response.new(status: StatusCode) -> Response { Response { status } }
+
+pub fn Response.with_header(move r: Response, name: str, value: str) -> Response {
+    r.headers.insert(name, value)
+    r
+}
+
+/// The bytes of a body that is in memory; empty for files and streams.
+pub fn Response.bytes(r: Response) -> [u8] {
+    match r.body {
+        .Bytes { bytes } => bytes.view_of(),
+        .Empty | .File { .. } | .Stream => [],
+    }
+}
+
+/// The body as text, with invalid UTF-8 replaced.
+pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.bytes()) }
+
+/// A response with `bytes` as its body and `content_type` unless that is empty.
+pub fn Response.of(move bytes: Vec<u8>, content_type: str) -> Response {
+    let r = Response { body: .Bytes { bytes } }
+    if !content_type.is_empty() { r.headers.append("content-type", content_type) }
+    r
+}
+
+/// Any type a handler may return.
+pub trait IntoResponse { fn into_response(move x: Self) -> Response from {} }
+
+/// A part of a response that comes before its body: the first members of a tuple.
+pub trait IntoResponseParts { fn apply(move x: Self, mut r: Response) }
+
+impl IntoResponse for Response { fn into_response(move x: Response) -> Response { x } }
+
+impl IntoResponse for () { fn into_response(move _x: ()) -> Response { Response {} } }
+
+impl IntoResponse for str {
+    fn into_response(move x: str) -> Response { Response.of(std.text.into_bytes(move x).into_vec(), "text/plain; charset=utf-8") }
+}
+
+impl IntoResponse for Vec<u8> {
+    fn into_response(move x: Vec<u8>) -> Response { Response.of(move x, "application/octet-stream") }
+}
+
+impl IntoResponse for StatusCode { fn into_response(move x: StatusCode) -> Response { Response { status: x } } }
+
+impl IntoResponse for HeaderMap { fn into_response(move x: HeaderMap) -> Response { Response { headers: x } } }
+
+/// The first `.Some` answers, `.None` is an empty 404.
+impl<T: IntoResponse> IntoResponse for Option<T> {
+    fn into_response(move x: Option<T>) -> Response {
+        match move x { .Some(v) => v.into_response(), .None => Response { status: .NotFound } }
+    }
+}
+
+impl<T: IntoResponse, E: IntoResponse> IntoResponse for Result<T, E> {
+    fn into_response(move x: Result<T, E>) -> Response {
+        match move x { .Ok(v) => v.into_response(), .Err(e) => e.into_response() }
+    }
+}
+
+impl IntoResponseParts for StatusCode { fn apply(move x: StatusCode, mut r: Response) { r.status = x } }
+
+/// Replaces the fields it names, like `insert`; a name given twice keeps both.
+impl IntoResponseParts for HeaderMap {
+    fn apply(move x: HeaderMap, mut r: Response) {
+        for f in x.fields() { r.headers.remove(f.name) }
+        for f in x.fields() { r.headers.append(f.name, f.value) }
+        if x.is_refused() { r.headers.refuse() }
+    }
+}
+
+/// `[("x-a", "1")]` in a tuple sets these fields.
+impl IntoResponseParts for Vec<(str, str)> {
+    fn apply(move x: Vec<(str, str)>, mut r: Response) {
+        let h = HeaderMap.new()
+        for (name, value) in x { h.append(name, value) }
+        HeaderMap.apply(move h, mut r)
+    }
+}
+
+impl<A: IntoResponseParts, R: IntoResponse> IntoResponse for (A, R) {
+    fn into_response(move x: (A, R)) -> Response {
+        let (a, body) = move x
+        let r = body.into_response()
+        A.apply(move a, mut r)
+        r
+    }
+}
+
+impl<A: IntoResponseParts, B: IntoResponseParts, R: IntoResponse> IntoResponse for (A, B, R) {
+    fn into_response(move x: (A, B, R)) -> Response {
+        let (a, b, body) = move x
+        let r = body.into_response()
+        A.apply(move a, mut r)
+        B.apply(move b, mut r)
+        r
+    }
+}
+
+impl<A: IntoResponseParts, B: IntoResponseParts, C: IntoResponseParts, R: IntoResponse> IntoResponse for (A, B, C, R) {
+    fn into_response(move x: (A, B, C, R)) -> Response {
+        let (a, b, c, body) = move x
+        let r = body.into_response()
+        A.apply(move a, mut r)
+        B.apply(move b, mut r)
+        C.apply(move c, mut r)
+        r
+    }
+}

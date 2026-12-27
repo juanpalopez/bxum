@@ -1,0 +1,166 @@
+namespace bxum
+
+/// A header extractor for these tests, with axum's message for a missing header.
+priv struct RequestUserAgent { text: str }
+impl FromRequest for RequestUserAgent {
+    fn from_request(mut req: Request) -> RequestUserAgent fails { Rejection } {
+        match req.headers.get("user-agent") {
+            .Some(v) => RequestUserAgent { text: v.to_owned() },
+            .None => fail Rejection.new(.MissingHeader, "Header of type `user-agent` was missing"),
+        }
+    }
+}
+
+/// The body as text, for these tests.
+priv struct RequestText { text: str }
+impl FromRequest for RequestText {
+    fn from_request(mut req: Request) -> RequestText fails { Rejection } {
+        let bytes = req.take_body()?
+        match try std.bytes.Bytes.into_str(std.bytes.Bytes.from_vec(move bytes)) {
+            .Ok(text) => RequestText { text },
+            .Err(_) => fail Rejection.new(.InvalidUtf8, "Request body didn't contain valid UTF-8"),
+        }
+    }
+}
+
+priv struct RequestPath { text: str }
+impl FromRequest for RequestPath {
+    fn from_request(mut req: Request) -> RequestPath fails { Rejection } { RequestPath { text: req.uri.path.clone() } }
+}
+
+// axum-macros from_request/pass/named.rs
+@derive(FromRequest)
+priv struct RequestNamed {
+    path: RequestPath,
+    user_agent: RequestUserAgent,
+    agent_again: Option<RequestUserAgent>,
+    host: Result<RequestUserAgent, Rejection>,
+    body: RequestText,
+}
+
+// from_request/pass/empty_named.rs and unit.rs: there is nothing to read, so nothing rejects.
+@derive(Copy, FromRequest)
+priv struct RequestEmpty {}
+
+// from_request/pass/tuple_same_type_twice.rs
+@derive(FromRequest)
+priv struct RequestTwice { a: RequestPath, b: RequestPath }
+
+/// A field read with its own function, as axum's `#[from_request(via(..))]` reads one through
+/// another extractor.
+priv fn request_agent_text(mut req: Request) -> str from {} fails { Rejection } { RequestUserAgent.from_request(mut req)?.text }
+
+// from_request/pass/named_via.rs
+@derive(FromRequest)
+priv struct RequestVia {
+    @FromRequest(from_request: request_agent_text)
+    agent: str,
+    path: RequestPath,
+}
+
+// A derived extractor inside another.
+@derive(FromRequest)
+priv struct RequestNested { inner: RequestVia, body: Option<RequestText> }
+
+priv fn request_post(body: str) -> Request {
+    Request.new(.Post, "/p").with_header("user-agent", "blood").with_body(std.bytes.of_str(body))
+}
+
+test "derived FromRequest reads every field in order" {
+    let req = request_post("hello")
+    let x = RequestNamed.from_request(mut req)?
+    assert x.path.text == "/p"
+    assert x.user_agent.text == "blood"
+    assert (x.agent_again ?? RequestUserAgent { text: "-" }).text == "blood"
+    assert x.host.is_ok()
+    assert x.body.text == "hello"
+    let _e = RequestEmpty.from_request(mut req)?
+    let t = RequestTwice.from_request(mut req)?
+    assert t.a.text == "/p" && t.b.text == "/p"
+}
+
+test "derived FromRequest answers the first rejection" {
+    let req = Request.new(.Get, "/p")
+    match try RequestNamed.from_request(mut req) {
+        .Ok(_) => assert false,
+        .Err(r) => {
+            assert r.kind == .MissingHeader
+            assert r.message == "Header of type `user-agent` was missing"
+        },
+    }
+    // Option and Result fields turn the rejection into a value.
+    let req = request_post("")
+    let x = RequestNamed.from_request(mut req)?
+    assert x.agent_again.is_some()
+}
+
+test "a field reads through its own function" {
+    let req = request_post("body")
+    let v = RequestVia.from_request(mut req)?
+    assert v.agent == "blood"
+    assert v.path.text == "/p"
+    let req = Request.new(.Get, "/q")
+    assert (try RequestVia.from_request(mut req)).is_err()
+}
+
+test "a derived extractor nests, and the second body reader is turned away" {
+    let req = request_post("once")
+    let n = RequestNested.from_request(mut req)?
+    assert n.inner.agent == "blood"
+    assert (n.body ?? RequestText { text: "-" }).text == "once"
+    match try RequestText.from_request(mut req) {
+        .Ok(_) => assert false,
+        .Err(r) => assert r.kind == .BodyTaken,
+    }
+}
+
+priv fn request_app(mut r: Router) {
+    r.on(MethodFilter.POST, "/p", { (x: RequestNamed) -> str => "${x.user_agent.text} ${x.body.text}" })
+}
+
+test "a derived extractor serves as a handler parameter" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(request_post("hi"), request_app)?
+        assert res.text() == "blood hi"
+        let res = oneshot(Request.new(.Post, "/p"), request_app)?
+        assert res.status == .BadRequest
+        assert res.text() == "Header of type `user-agent` was missing"
+    }
+}
+
+// A generic struct derives for every `T` that is an extractor itself.
+@derive(FromRequest)
+priv struct RequestGeneric<T> { a: T, b: Result<T, Rejection> }
+
+test "a generic struct derives FromRequest" {
+    let req = request_post("x")
+    let g = FromRequest.from_request<RequestGeneric<RequestPath>>(mut req)?
+    assert g.a.text == "/p"
+    assert g.b is .Ok(p) && p.text == "/p"
+    let g = FromRequest.from_request<RequestGeneric<RequestText>>(mut req)?
+    assert g.a.text == "x"
+    assert g.b is .Err(r) && r.kind == .BodyTaken
+}
+
+/// axum's `#[from_request(via(Path))] id: u64`: the field is read through `Path` and unwrapped.
+priv fn request_path_id(mut req: Request) -> u64 from {} fails { Rejection } { Path<u64>.from_request(mut req)?.value }
+
+@derive(FromRequest)
+priv struct RequestShow {
+    @FromRequest(from_request: request_path_id)
+    id: u64,
+    query: Query<Vec<(str, str)>>,
+}
+
+priv fn request_show_app(mut r: Router) {
+    r.on(MethodFilter.GET, "/users/{id}", { (x: RequestShow) -> str => "${x.id} ${x.query.value.len()}" })
+}
+
+test "a field reads through Path, as axum's via does" {
+    provide { std.sys.Net.Live } {
+        assert oneshot(Request.new(.Get, "/users/7?a=1&b=2"), request_show_app)?.text() == "7 2"
+        let res = oneshot(Request.new(.Get, "/users/x"), request_show_app)?
+        assert res.status == .BadRequest
+        assert res.text() == "Invalid URL: Cannot parse `x` to a `u64`"
+    }
+}

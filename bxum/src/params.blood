@@ -1,0 +1,454 @@
+/// Text parameters (path segments, query strings and forms) read into typed values.
+namespace bxum
+
+/// Why a parameter could not be read. `message` is the reason in serde's words, such as
+/// `invalid digit found in string` or ``missing field `id` ``; `kind` says which value failed
+/// and where, so that each extractor can phrase the rejection as axum does.
+@derive(Eq, Show)
+pub struct ParamError {
+    /// The parameter's name; empty when the error is about the whole set.
+    pub name: str,
+    pub message: str,
+    pub kind: ParamError.Kind = .Other,
+}
+
+/// What a [[ParamError]] is about.
+@derive(Eq, Show)
+pub enum ParamError.Kind {
+    /// The message says it all: a missing or repeated field, an unknown variant.
+    Other,
+    /// The set holds `got` parameters where `expected` were wanted.
+    Count { got: u64, expected: u64 },
+    /// The one parameter, `value`, is not a `expected`. An empty `expected` means the message
+    /// explains the failure by itself, as for a [[std.Uuid]].
+    Value { value: str, expected: str },
+    /// The parameter at `index` of a tuple is not a `expected`.
+    ValueAt { index: u64, value: str, expected: str },
+    /// The parameter `name`, read by its name, is not a `expected`.
+    Field { value: str, expected: str },
+}
+
+/// The error of a [[FromParam]] impl: `text` is not a `expected` because of `message`.
+pub fn ParamError.invalid(text: str, expected: str, message: str) -> ParamError {
+    ParamError { name: "", message: message.clone(), kind: .Value { value: text.clone(), expected: expected.clone() } }
+}
+
+/// The error of a set that holds `got` parameters where `expected` were wanted.
+pub fn ParamError.count(got: u64, expected: u64) -> ParamError {
+    ParamError { name: "", message: "invalid length ${got}, expected ${expected}", kind: .Count { got, expected } }
+}
+
+/// Names the parameter `e` is about, the one parameter of a scalar.
+pub fn ParamError.named(move e: ParamError, name: str) -> ParamError {
+    e.name = name.clone()
+    e
+}
+
+/// Places `e` at `index` of a tuple, in the parameter `name`.
+pub fn ParamError.at_index(move e: ParamError, index: u64, name: str) -> ParamError {
+    let ParamError { message, kind, .. } = move e
+    let kind = match move kind {
+        .Value { value, expected } => ParamError.Kind.ValueAt { index, value, expected },
+        k => k,
+    }
+    ParamError { name: name.clone(), message, kind }
+}
+
+/// Places `e` in the parameter `name`, read by its name.
+pub fn ParamError.at_field(move e: ParamError, name: str) -> ParamError {
+    let ParamError { message, kind, .. } = move e
+    let kind = match move kind {
+        .Value { value, expected } => ParamError.Kind.Field { value, expected },
+        k => k,
+    }
+    ParamError { name: name.clone(), message, kind }
+}
+
+/// Name and value pairs in order, percent-decoded.
+@derive(Eq, Show, Default)
+pub struct ParamList { pub pairs: Vec<PathParam> = [] }
+
+/// The attribute of a variant for `@derive(bxum.FromParam)`: `@bxum.FromParam(rename: "c")`.
+pub struct FromParam.Attrs {
+    /// The text that names the variant, in place of the variant's own name.
+    pub rename: str = "",
+}
+
+/// One value as text: a path segment, or the value of a query or form field.
+///
+/// `@derive(bxum.FromParam)` writes it for an enum without fields, by the variants' names.
+@deriver(bxum.derive_from_param, attrs: FromParam.Attrs, uses: [ParamError, bxum.internal.unknown_variant])
+pub trait FromParam {
+    /// Reads `text`, which is already percent-decoded. A failure is [[ParamError.invalid]].
+    fn from_param(text: str) -> Self from {} fails { ParamError }
+    fn to_param(x: Self) -> str
+}
+
+/// The attribute of a field for `@derive(bxum.Params)`: `@bxum.Params(rename: "value")`.
+pub struct Params.Attrs {
+    /// The parameter's name, in place of the field's own name.
+    pub rename: str = "",
+}
+
+/// A whole set of parameters: a scalar or tuple by position, a struct by field name.
+/// `@derive(bxum.Params)` writes it for a struct whose fields are [[FromParam]], or an `Option`
+/// or `Vec` of one, and for an enum that derives [[FromParam]], read as one value.
+@deriver(
+    bxum.derive_params,
+    attrs: Params.Attrs,
+    uses: [
+        ParamError,
+        ParamList,
+        bxum.internal.param_has,
+        bxum.internal.param_required,
+        bxum.internal.param_optional,
+        bxum.internal.param_many,
+        bxum.internal.param_put,
+        bxum.internal.param_put_optional,
+        bxum.internal.param_put_many,
+        bxum.internal.param_scalar,
+        bxum.internal.param_put_scalar,
+    ],
+)
+pub trait Params {
+    fn from_params(p: ParamList) -> Self from {} fails { ParamError }
+    fn to_params(x: Self, mut out: ParamList)
+}
+
+// One value of each kind.
+
+impl FromParam for str {
+    fn from_param(text: str) -> str fails { ParamError } { text.clone() }
+    fn to_param(x: str) -> str { x.clone() }
+}
+
+impl FromParam for bool {
+    fn from_param(text: str) -> bool fails { ParamError } {
+        std.num.parse_bool(text) ?? fail ParamError.invalid(text, "bool", "provided string was not `true` or `false`")
+    }
+    fn to_param(x: bool) -> str { if x { "true" } else { "false" } }
+}
+
+/// Reads an unsigned integer of at most `max`, with Rust's reasons.
+priv fn param_unsigned(text: str, max: u64, expected: str) -> u64 fails { ParamError } {
+    let n: Option<u64> = try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Overflow {} => .None,
+        std.Malformed { .. } => fail ParamError.invalid(text, expected, integer_reason(text)),
+    }
+    match n {
+        .Some(n) if n <= max => n,
+        _ => fail ParamError.invalid(text, expected, "number too large to fit in target type"),
+    }
+}
+
+/// Reads a signed integer in `min..=max`, with Rust's reasons.
+priv fn param_signed(text: str, min: i64, max: i64, expected: str) -> i64 fails { ParamError } {
+    let n: Option<i64> = try { .Some(std.num.parse_i64(text)?) } catch {
+        std.Overflow {} => .None,
+        std.Malformed { .. } => fail ParamError.invalid(text, expected, integer_reason(text)),
+    }
+    match n {
+        .Some(n) if n >= min && n <= max => n,
+        _ => {
+            let reason = if text.starts_with("-") { "number too small to fit in target type" } else { "number too large to fit in target type" }
+            fail ParamError.invalid(text, expected, reason)
+        },
+    }
+}
+
+priv fn integer_reason(text: str) -> str {
+    if text.is_empty() { "cannot parse integer from empty string" } else { "invalid digit found in string" }
+}
+
+priv fn float_reason(text: str) -> str {
+    if text.is_empty() { "cannot parse float from empty string" } else { "invalid float literal" }
+}
+
+impl FromParam for u8 {
+    fn from_param(text: str) -> u8 fails { ParamError } { param_unsigned(text, std.u8.MAX.to_u64(), "u8")?.to_u8() }
+    fn to_param(x: u8) -> str { "$x" }
+}
+
+impl FromParam for u16 {
+    fn from_param(text: str) -> u16 fails { ParamError } { param_unsigned(text, std.u16.MAX.to_u64(), "u16")?.to_u16() }
+    fn to_param(x: u16) -> str { "$x" }
+}
+
+impl FromParam for u32 {
+    fn from_param(text: str) -> u32 fails { ParamError } { param_unsigned(text, std.u32.MAX.to_u64(), "u32")?.to_u32() }
+    fn to_param(x: u32) -> str { "$x" }
+}
+
+impl FromParam for u64 {
+    fn from_param(text: str) -> u64 fails { ParamError } { param_unsigned(text, std.u64.MAX, "u64")? }
+    fn to_param(x: u64) -> str { "$x" }
+}
+
+impl FromParam for i8 {
+    fn from_param(text: str) -> i8 fails { ParamError } { param_signed(text, std.i8.MIN.to_i64(), std.i8.MAX.to_i64(), "i8")?.to_i8() }
+    fn to_param(x: i8) -> str { "$x" }
+}
+
+impl FromParam for i16 {
+    fn from_param(text: str) -> i16 fails { ParamError } { param_signed(text, std.i16.MIN.to_i64(), std.i16.MAX.to_i64(), "i16")?.to_i16() }
+    fn to_param(x: i16) -> str { "$x" }
+}
+
+impl FromParam for i32 {
+    fn from_param(text: str) -> i32 fails { ParamError } { param_signed(text, std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), "i32")?.to_i32() }
+    fn to_param(x: i32) -> str { "$x" }
+}
+
+impl FromParam for i64 {
+    fn from_param(text: str) -> i64 fails { ParamError } { param_signed(text, std.i64.MIN, std.i64.MAX, "i64")? }
+    fn to_param(x: i64) -> str { "$x" }
+}
+
+/// Decimal or scientific notation, `inf` and `nan`, as Rust reads an `f32`.
+impl FromParam for f32 {
+    fn from_param(text: str) -> f32 fails { ParamError } {
+        std.num.parse_f32(text) ?? fail ParamError.invalid(text, "f32", float_reason(text))
+    }
+    fn to_param(x: f32) -> str {
+        let s = ""
+        std.text.push_f32_shortest(mut s, x)
+        if s.ends_with(".0") { return s[0..s.len() - 2].clone() }
+        s
+    }
+}
+
+impl FromParam for f64 {
+    fn from_param(text: str) -> f64 fails { ParamError } {
+        std.num.parse_f64(text) ?? fail ParamError.invalid(text, "f64", float_reason(text))
+    }
+    fn to_param(x: f64) -> str {
+        let s = ""
+        std.text.push_f64_shortest_compact(mut s, x)
+        s
+    }
+}
+
+/// The forms the `uuid` crate reads: hyphenated, 32 digits, braced and `urn:uuid:`, in either
+/// case. It is written hyphenated, in lower case.
+impl FromParam for std.Uuid {
+    fn from_param(text: str) -> std.Uuid fails { ParamError } {
+        let body: view str = if text.starts_with("urn:uuid:") {
+            text[9..]
+        } else if text.len() >= 2 && text.starts_with("{") && text.ends_with("}") {
+            text[1..text.len() - 1]
+        } else {
+            text[..]
+        }
+        let parsed = if body.len() == 32 && is_hex(body) {
+            try std.Uuid.parse("${body[0..8]}-${body[8..12]}-${body[12..16]}-${body[16..20]}-${body[20..32]}")
+        } else {
+            try std.Uuid.parse(body)
+        }
+        match parsed {
+            .Ok(u) => u,
+            .Err(_) => fail ParamError.invalid(text, "", "UUID parsing failed: ${uuid_reason(text, body)}"),
+        }
+    }
+    fn to_param(x: std.Uuid) -> str { x.text() }
+}
+
+priv fn is_hex(s: [u8]) -> bool {
+    for b in s { if !std.text.is_ascii_hexdigit(b) { return false } }
+    true
+}
+
+/// The `uuid` crate's reason for text that is not a UUID.
+priv fn uuid_reason(text: str, body: str) -> str {
+    let prefix = text.len() - body.len()
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if !std.text.is_ascii_hexdigit(b) && b != '-' {
+            let at = body.floor_char_boundary(i)
+            let c = std.text.decode_char(body, at)
+            return "invalid character: expected an optional prefix of `urn:uuid:` followed by [0-9a-fA-F-], found `${body[at..at + c.len]}` at ${prefix + at + 1}"
+        }
+    }
+    let groups = body.split("-")
+    if groups.len() == 1 && prefix == 0 {
+        return "invalid length: expected length 32 for simple format, found ${body.len()}"
+    }
+    if groups.len() != 5 {
+        return "invalid group count: expected 5, found ${groups.len()}"
+    }
+    let wanted: [u64; 5] = [8, 4, 4, 4, 12]
+    for g in 0..5 {
+        if groups[g].len() != wanted[g] {
+            return "invalid group length in group $g: expected ${wanted[g]}, found ${groups[g].len()}"
+        }
+    }
+    "invalid UUID"
+}
+
+// Sets of parameters.
+
+/// Reads the one value of a scalar set, by position.
+pub fn bxum.internal.param_scalar<T: FromParam>(p: ParamList) -> T from {} fails { ParamError } {
+    if p.pairs.len() != 1 { fail ParamError.count(p.pairs.len(), 1) }
+    let pair = p.pairs[0]
+    match try T.from_param(pair.value) {
+        .Ok(v) => v,
+        .Err(e) => fail e.named(pair.name),
+    }
+}
+
+/// Reads the value at `index` of a tuple.
+priv fn params_at<T: FromParam>(p: ParamList, index: u64) -> T from {} fails { ParamError } {
+    let pair = p.pairs[index]
+    match try T.from_param(pair.value) {
+        .Ok(v) => v,
+        .Err(e) => fail e.at_index(index, pair.name),
+    }
+}
+
+priv fn params_count(p: ParamList, expected: u64) fails { ParamError } {
+    if p.pairs.len() != expected { fail ParamError.count(p.pairs.len(), expected) }
+}
+
+/// Writes a scalar as one nameless pair.
+pub fn bxum.internal.param_put_scalar<T: FromParam>(x: T, mut out: ParamList) {
+    out.pairs.push(PathParam { name: "", value: T.to_param(x) })
+}
+
+impl Params for str {
+    fn from_params(p: ParamList) -> str fails { ParamError } { bxum.internal.param_scalar<str>(p)? }
+    fn to_params(x: str, mut out: ParamList) { bxum.internal.param_put_scalar<str>(x, mut out) }
+}
+
+impl Params for bool {
+    fn from_params(p: ParamList) -> bool fails { ParamError } { bxum.internal.param_scalar<bool>(p)? }
+    fn to_params(x: bool, mut out: ParamList) { bxum.internal.param_put_scalar<bool>(x, mut out) }
+}
+
+impl Params for u8 {
+    fn from_params(p: ParamList) -> u8 fails { ParamError } { bxum.internal.param_scalar<u8>(p)? }
+    fn to_params(x: u8, mut out: ParamList) { bxum.internal.param_put_scalar<u8>(x, mut out) }
+}
+
+impl Params for u16 {
+    fn from_params(p: ParamList) -> u16 fails { ParamError } { bxum.internal.param_scalar<u16>(p)? }
+    fn to_params(x: u16, mut out: ParamList) { bxum.internal.param_put_scalar<u16>(x, mut out) }
+}
+
+impl Params for u32 {
+    fn from_params(p: ParamList) -> u32 fails { ParamError } { bxum.internal.param_scalar<u32>(p)? }
+    fn to_params(x: u32, mut out: ParamList) { bxum.internal.param_put_scalar<u32>(x, mut out) }
+}
+
+impl Params for u64 {
+    fn from_params(p: ParamList) -> u64 fails { ParamError } { bxum.internal.param_scalar<u64>(p)? }
+    fn to_params(x: u64, mut out: ParamList) { bxum.internal.param_put_scalar<u64>(x, mut out) }
+}
+
+impl Params for i8 {
+    fn from_params(p: ParamList) -> i8 fails { ParamError } { bxum.internal.param_scalar<i8>(p)? }
+    fn to_params(x: i8, mut out: ParamList) { bxum.internal.param_put_scalar<i8>(x, mut out) }
+}
+
+impl Params for i16 {
+    fn from_params(p: ParamList) -> i16 fails { ParamError } { bxum.internal.param_scalar<i16>(p)? }
+    fn to_params(x: i16, mut out: ParamList) { bxum.internal.param_put_scalar<i16>(x, mut out) }
+}
+
+impl Params for i32 {
+    fn from_params(p: ParamList) -> i32 fails { ParamError } { bxum.internal.param_scalar<i32>(p)? }
+    fn to_params(x: i32, mut out: ParamList) { bxum.internal.param_put_scalar<i32>(x, mut out) }
+}
+
+impl Params for i64 {
+    fn from_params(p: ParamList) -> i64 fails { ParamError } { bxum.internal.param_scalar<i64>(p)? }
+    fn to_params(x: i64, mut out: ParamList) { bxum.internal.param_put_scalar<i64>(x, mut out) }
+}
+
+impl Params for f32 {
+    fn from_params(p: ParamList) -> f32 fails { ParamError } { bxum.internal.param_scalar<f32>(p)? }
+    fn to_params(x: f32, mut out: ParamList) { bxum.internal.param_put_scalar<f32>(x, mut out) }
+}
+
+impl Params for f64 {
+    fn from_params(p: ParamList) -> f64 fails { ParamError } { bxum.internal.param_scalar<f64>(p)? }
+    fn to_params(x: f64, mut out: ParamList) { bxum.internal.param_put_scalar<f64>(x, mut out) }
+}
+
+impl Params for std.Uuid {
+    fn from_params(p: ParamList) -> std.Uuid fails { ParamError } { bxum.internal.param_scalar<std.Uuid>(p)? }
+    fn to_params(x: std.Uuid, mut out: ParamList) { bxum.internal.param_put_scalar<std.Uuid>(x, mut out) }
+}
+
+impl<A: FromParam, B: FromParam> Params for (A, B) {
+    fn from_params(p: ParamList) -> (A, B) fails { ParamError } {
+        params_count(p, 2)?
+        let a = params_at<A>(p, 0)?
+        let b = params_at<B>(p, 1)?
+        (move a, move b)
+    }
+    fn to_params(x: (A, B), mut out: ParamList) {
+        bxum.internal.param_put_scalar<A>(x.0, mut out)
+        bxum.internal.param_put_scalar<B>(x.1, mut out)
+    }
+}
+
+impl<A: FromParam, B: FromParam, C: FromParam> Params for (A, B, C) {
+    fn from_params(p: ParamList) -> (A, B, C) fails { ParamError } {
+        params_count(p, 3)?
+        let a = params_at<A>(p, 0)?
+        let b = params_at<B>(p, 1)?
+        let c = params_at<C>(p, 2)?
+        (move a, move b, move c)
+    }
+    fn to_params(x: (A, B, C), mut out: ParamList) {
+        bxum.internal.param_put_scalar<A>(x.0, mut out)
+        bxum.internal.param_put_scalar<B>(x.1, mut out)
+        bxum.internal.param_put_scalar<C>(x.2, mut out)
+    }
+}
+
+impl<A: FromParam, B: FromParam, C: FromParam, D: FromParam> Params for (A, B, C, D) {
+    fn from_params(p: ParamList) -> (A, B, C, D) fails { ParamError } {
+        params_count(p, 4)?
+        let a = params_at<A>(p, 0)?
+        let b = params_at<B>(p, 1)?
+        let c = params_at<C>(p, 2)?
+        let d = params_at<D>(p, 3)?
+        (move a, move b, move c, move d)
+    }
+    fn to_params(x: (A, B, C, D), mut out: ParamList) {
+        bxum.internal.param_put_scalar<A>(x.0, mut out)
+        bxum.internal.param_put_scalar<B>(x.1, mut out)
+        bxum.internal.param_put_scalar<C>(x.2, mut out)
+        bxum.internal.param_put_scalar<D>(x.3, mut out)
+    }
+}
+
+/// Every pair, in order.
+impl Params for Vec<(str, str)> {
+    fn from_params(p: ParamList) -> Vec<(str, str)> fails { ParamError } { [(q.name.clone(), q.value.clone()) for q in p.pairs] }
+    fn to_params(x: Vec<(str, str)>, mut out: ParamList) {
+        for (name, value) in x { out.pairs.push(PathParam { name: name.clone(), value: value.clone() }) }
+    }
+}
+
+/// Every pair; of a repeated name, the last value.
+impl Params for Map<str, str> {
+    fn from_params(p: ParamList) -> Map<str, str> fails { ParamError } {
+        let m = Map.new<str, str>()
+        for q in p.pairs { m.insert(q.name.clone(), q.value.clone()) }
+        m
+    }
+    fn to_params(x: Map<str, str>, mut out: ParamList) {
+        let names = x.keys_view()
+        let values = x.values_view()
+        for i in 0..names.len() { out.pairs.push(PathParam { name: names[i].clone(), value: values[i].clone() }) }
+    }
+}
+
+impl Params for ParamList {
+    fn from_params(p: ParamList) -> ParamList fails { ParamError } { p.clone() }
+    fn to_params(x: ParamList, mut out: ParamList) {
+        for q in x.pairs { out.pairs.push(q.clone()) }
+    }
+}

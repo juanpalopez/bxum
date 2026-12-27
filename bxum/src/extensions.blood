@@ -1,0 +1,37 @@
+/// Values a middleware hands to the handlers behind it.
+namespace bxum
+
+/// A type that can travel in [[Extensions]]: `@derive(bind.Pack)` plus a name of its own.
+///
+///     @derive(bind.Pack)
+///     pub struct CurrentUser { id: u64, name: str }
+///     impl bxum.ExtensionKey for CurrentUser { fn extension_key() -> str { "app.CurrentUser" } }
+pub trait ExtensionKey {
+    /// A name no other extension type of the program uses.
+    fn extension_key() -> str
+}
+
+priv struct ExtensionSlot { key: str, packed: Vec<u8> }
+
+/// At most one value per type. Blood has no type-erased box, so values are kept in `bind.Pack`'s
+/// compact form.
+pub struct Extensions { priv slots: Vec<ExtensionSlot> = [] }
+
+pub fn Extensions.insert<T: ExtensionKey + bind.Pack>(mut e: Extensions, value: T) {
+    let key = ExtensionKey.extension_key<T>()
+    let packed: Vec<u8> = []
+    bind.Pack.pack(value, mut packed.items)
+    e.slots.retain({ s => s.key != key })
+    e.slots.push(ExtensionSlot { key, packed })
+}
+
+pub fn Extensions.get<T: ExtensionKey + bind.Pack>(e: Extensions) -> Option<T> {
+    let key = ExtensionKey.extension_key<T>()
+    for s in e.slots {
+        if s.key == key {
+            let r = bind.reader(s.packed) ?? return .None
+            return match try bind.Pack.unpack<T>(s.packed, mut r) { .Ok(v) => .Some(v), .Err(_) => .None }
+        }
+    }
+    .None
+}

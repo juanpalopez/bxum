@@ -1,0 +1,6 @@
+Package {
+    name: "hello-world"
+    src: "src"
+    entry: "hello_world.main"
+    deps: [Dep { name: "bxum" }]
+}

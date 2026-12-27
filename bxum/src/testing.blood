@@ -1,0 +1,31 @@
+/// Calling an app without a socket.
+namespace bxum
+
+/// Answers `req` with `app` as the server would, and runs a streaming handler to its end:
+///
+///     test "it says hello" {
+///         provide { std.sys.Net.Live } {
+///             let res = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => app(mut r) })?
+///             assert res.text() == "Hello, World!"
+///         }
+///     }
+pub fn oneshot(move req: Request, app: (mut Router) -> ()) -> Response from {} needs { std.sys.Net } fails { RouteError } {
+    oneshot_with(move req, [], app)?
+}
+
+/// Like [[oneshot]], for a streaming handler that reads: `inbox` is what the peer sends it.
+pub fn oneshot_with(move req: Request, inbox: [u8], app: (mut Router) -> ()) -> Response from {} needs { std.sys.Net } fails { RouteError } {
+    let table = RouteTable.build(app)?
+    let m = table.find(req.method, req.uri.path)
+    let size = match req.body { .Ready { bytes } => bytes.len(), _ => 0 }
+    if size > m.body_limit { req.body = .TooLarge { limit: m.body_limit } }
+    let res = m.answer(mut req, app)
+    if res.headers.is_refused() { return Response.new(.InternalServerError) }
+    if res.body is .Stream {
+        let w = m.stream(mut req, Wire.of_bytes(inbox), app)
+        res.body = .Bytes { bytes: w.sent().to_vec() }
+        w.close()
+    }
+    if req.method is .Head { res.body = .Empty }
+    res
+}

@@ -1,0 +1,269 @@
+/// `multipart/form-data` request bodies (RFC 7578, on RFC 2046's multipart syntax).
+namespace bxum
+
+/// Limits on a multipart body besides the route's body limit.
+@derive(Copy)
+pub struct MultipartLimits {
+    /// How many parts the body may have. More is a `413`.
+    pub parts: u64 = 1_000,
+    /// How many header fields one part may have.
+    pub headers: u64 = 32,
+    /// How many bytes the header block of one part may take.
+    pub header_bytes: u64 = 8_192,
+}
+
+/// A `multipart/form-data` body, read one part at a time with [[Multipart.next_field]], or
+/// with [[Multipart.read_field]] where it is borrowed, as a handler's parameter is:
+///
+///     r.post("/upload", { (form: bxum.Multipart) -> Result<str, bxum.Rejection> =>
+///         let names = ""
+///         let at = bxum.MultipartCursor {}
+///         while form.read_field(mut at)? is .Some(field) { names.push("${field.name ?? "-"} ") }
+///         .Ok(names)
+///     })
+///
+/// The extractor rejects a request whose `Content-Type` is not `multipart/form-data` with a
+/// usable `boundary`. The body is already in memory, so parts are not streamed: each [[Field]]
+/// holds its bytes.
+pub struct Multipart {
+    priv body: Vec<u8>,
+    /// `--` and the boundary: what starts every delimiter line.
+    priv dash_boundary: str,
+    priv cursor: MultipartCursor = MultipartCursor {},
+    pub limits: MultipartLimits = MultipartLimits {},
+}
+
+/// How far [[Multipart.read_field]] has read a body.
+@derive(Copy)
+pub struct MultipartCursor {
+    /// Where the next delimiter's `--` is, once the first one was found.
+    priv next: Option<u64> = .None,
+    priv is_done: bool = false,
+    priv parts: u64 = 0,
+}
+
+/// One part of a multipart body.
+pub struct Field {
+    /// The `name` of its `Content-Disposition`.
+    pub name: Option<str>,
+    /// The `filename*` (RFC 5987) or else the `filename` of its `Content-Disposition`.
+    pub file_name: Option<str>,
+    /// Its `Content-Type`.
+    pub content_type: Option<str>,
+    /// All its header fields.
+    pub headers: HeaderMap,
+    pub bytes: Vec<u8>,
+}
+
+/// The part's bytes as text, with invalid UTF-8 replaced.
+pub fn Field.text(f: Field) -> str { std.text.from_utf8_lossy(f.bytes) }
+
+impl FromRequest for Multipart {
+    fn from_request(mut req: Request) -> Multipart fails { Rejection } {
+        let boundary: Option<str> = match req.headers.get("content-type") { .Some(ct) => multipart_boundary(ct), .None => .None }
+        let .Some(boundary) = boundary else {
+            fail Rejection.new(.InvalidBoundary, "Invalid `boundary` for `multipart/form-data` request")
+        }
+        let body = try { req.take_body()? } catch {
+            Rejection { kind: .BodyTooLarge, .. } => fail Rejection.new(.BodyTooLarge, "Request payload is too large"),
+            e => fail e,
+        }
+        Multipart { body, dash_boundary: "--${boundary}" }
+    }
+}
+
+/// A multipart body from its bytes and boundary, for reading one outside a handler.
+pub fn Multipart.new(move body: Vec<u8>, boundary: str) -> Multipart { Multipart { body, dash_boundary: "--${boundary}" } }
+
+/// The next part, or `.None` after the last one. A body that breaks the multipart syntax, ends
+/// before its closing delimiter or passes a limit fails.
+pub fn Multipart.next_field(mut m: Multipart) -> Option<Field> fails { Rejection } {
+    let at = m.cursor
+    let field = m.read_field(mut at)?
+    m.cursor = at
+    field
+}
+
+/// The part after `cursor`, moving `cursor` past it, or `.None` after the last one; it fails
+/// as [[Multipart.next_field]] does.
+pub fn Multipart.read_field(m: Multipart, mut cursor: MultipartCursor) -> Option<Field> fails { Rejection } {
+    if cursor.is_done { return .None }
+    let body: [u8] = m.body
+    let len = body.len()
+    let dash_len = m.dash_boundary.len()
+    // The first delimiter starts the body or a line; what is before it is a preamble.
+    let at = match cursor.next {
+        .Some(at) => at,
+        .None => if std.bytes.starts_with(body, m.dash_boundary) {
+            0
+        } else {
+            let found = std.bytes.find(body, 0, len, "\r\n${m.dash_boundary}")
+            if found == len { fail multipart_error("incomplete multipart stream") }
+            found + 2
+        },
+    }
+    let p = at + dash_len
+    if len - p >= 2 && body[p] == '-' && body[p + 1] == '-' {
+        // The close delimiter; what follows it is an epilogue.
+        cursor.is_done = true
+        return .None
+    }
+    // Transport padding, then the line break.
+    while p < len && (body[p] == ' ' || body[p] == '\t') { p += 1 }
+    if len - p < 2 || body[p] != '\r' || body[p + 1] != '\n' { fail multipart_error("incomplete multipart stream") }
+    p += 2
+    cursor.parts += 1
+    if cursor.parts > m.limits.parts { fail Rejection.new(.BodyTooLarge, "Request payload is too large") }
+    let headers = HeaderMap.new()
+    let data = p
+    if len - p >= 2 && body[p] == '\r' && body[p + 1] == '\n' {
+        data = p + 2
+    } else {
+        let window = std.num.min(len, p + m.limits.header_bytes + 4)
+        let end = std.bytes.find(body, p, window, "\r\n\r\n")
+        if end == window {
+            let message = if window < len { "field headers exceed the size limit: ${m.limits.header_bytes} bytes" } else { "failed to read field complete headers" }
+            fail multipart_error(message)
+        }
+        read_part_headers(body[p..end + 2], m.limits.headers, mut headers)?
+        data = end + 4
+    }
+    let disposition = match headers.get("content-disposition") { .Some(v) => Disposition.parse(v), .None => Disposition {} }
+    let end = std.bytes.find(body, data, len, "\r\n${m.dash_boundary}")
+    if end == len {
+        let message = match disposition.name {
+            .Some(n) => "field \"${n}\" received with incomplete data",
+            .None => "field received with incomplete data",
+        }
+        fail multipart_error(message)
+    }
+    cursor.next = .Some(end + 2)
+    let content_type: Option<str> = match headers.get("content-type") { .Some(v) => .Some(v.to_owned()), .None => .None }
+    .Some(Field {
+        name: disposition.name,
+        file_name: disposition.file_name,
+        content_type,
+        headers,
+        bytes: body[data..end].to_vec(),
+    })
+}
+
+priv fn multipart_error(message: str) -> Rejection { Rejection.new(.InvalidMultipart, message) }
+
+/// Reads `name: value` lines, each ended by CRLF, into `headers`.
+priv fn read_part_headers(block: [u8], limit: u64, mut headers: HeaderMap) fails { Rejection } {
+    if !std.bytes.is_valid_utf8(block) { fail multipart_error("failed to decode field's raw header value") }
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < block.len() {
+        let end = std.bytes.find(block, at, block.len(), "\r\n")
+        let line = block[at..end]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        count += 1
+        if colon == line.len() || count > limit || !is_field_name(line[0..colon]) {
+            fail multipart_error("failed to read headers")
+        }
+        let value = std.bytes.trim_ascii(line[colon + 1..line.len()])
+        if !is_field_value(value) { fail multipart_error("failed to read headers") }
+        let name = std.bytes.to_str(line[0..colon]) ?? fail multipart_error("failed to read headers")
+        let text = std.bytes.to_str(value) ?? fail multipart_error("failed to decode field's raw header value")
+        headers.append(name, text)
+        at = end + 2
+    }
+}
+
+/// The boundary of a `multipart/form-data` media type, if it has a valid one (RFC 2046
+/// section 5.1.1: 1 to 70 characters of a small set, not ending in a space).
+priv fn multipart_boundary(content_type: str) -> Option<str> {
+    let .Some(m) = find_media_type(content_type) else { return .None }
+    if !std.bytes.eq_ignore_ascii_case(content_type, m.start, m.slash, "multipart")
+        || !std.bytes.eq_ignore_ascii_case(content_type, m.slash + 1, m.end, "form-data") {
+        return .None
+    }
+    let at = m.params
+    while next_param(content_type, mut at) is .Some(p) {
+        if !std.bytes.eq_ignore_ascii_case(content_type, p.name_start, p.name_end, "boundary") { continue }
+        let b: [u8] = p.value
+        if b.is_empty() || b.len() > 70 || b[b.len() - 1] == ' ' { return .None }
+        for c in b {
+            let ok = std.text.is_ascii_alnum(c) || match c {
+                '\'' | '(' | ')' | '+' | '_' | ',' | '-' | '.' | '/' | ':' | '=' | '?' | ' ' => true,
+                _ => false,
+            }
+            if !ok { return .None }
+        }
+        return .Some(p.value)
+    }
+    .None
+}
+
+/// A `; name=value` parameter: the name is `text[name_start..name_end]`, the value is unquoted.
+priv struct HeaderParam { name_start: u64, name_end: u64, value: str }
+
+/// The parameter at `at`, which is at a `;` or the end, moving `at` past it. A malformed one
+/// ends the list.
+priv fn next_param(text: str, mut at: u64) -> Option<HeaderParam> {
+    let s: [u8] = text
+    let n = s.len()
+    while at < n && (s[at] == ';' || s[at] == ' ' || s[at] == '\t') { at += 1 }
+    if at >= n { return .None }
+    let name_start = at
+    while at < n && is_token_byte(s[at]) { at += 1 }
+    let name_end = at
+    if name_end == name_start || at >= n || s[at] != '=' { at = n; return .None }
+    at += 1
+    if at < n && s[at] == '"' {
+        let value = std.bytes.Bytes.new()
+        at += 1
+        while at < n && s[at] != '"' {
+            // A quoted-pair escapes `"` and `\`; any other backslash is kept, as in a Windows path.
+            if s[at] == '\\' && at + 1 < n && (s[at + 1] == '"' || s[at + 1] == '\\') { at += 1 }
+            value.push_byte(s[at])
+            at += 1
+        }
+        if at >= n { return .None }
+        at += 1
+        let text = value.into_str() ?? return .None
+        return .Some(HeaderParam { name_start, name_end, value: text })
+    }
+    let start = at
+    while at < n && s[at] != ';' { at += 1 }
+    let end = at
+    while end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') { end -= 1 }
+    .Some(HeaderParam { name_start, name_end, value: text[start..end].clone() })
+}
+
+/// What a part's `Content-Disposition` says.
+priv struct Disposition { name: Option<str> = .None, file_name: Option<str> = .None }
+
+priv fn Disposition.parse(value: str) -> Disposition {
+    let d = Disposition {}
+    let extended: Option<str> = .None
+    let at = std.bytes.find_byte(value, 0, value.len(), ';')
+    while next_param(value, mut at) is .Some(p) {
+        if std.bytes.eq_ignore_ascii_case(value, p.name_start, p.name_end, "name") {
+            d.name = .Some(p.value)
+        } else if std.bytes.eq_ignore_ascii_case(value, p.name_start, p.name_end, "filename") {
+            d.file_name = .Some(p.value)
+        } else if std.bytes.eq_ignore_ascii_case(value, p.name_start, p.name_end, "filename*") {
+            extended = decode_ext_value(p.value)
+        }
+    }
+    if extended is .Some(_) { d.file_name = extended }
+    d
+}
+
+/// An RFC 5987 `ext-value`, `UTF-8'en'%E2%82%AC.txt`, in UTF-8 or ISO-8859-1. Anything else is
+/// `.None`, and the plain `filename` stands.
+priv fn decode_ext_value(text: str) -> Option<str> {
+    let first = std.bytes.find_byte(text, 0, text.len(), '\'')
+    if first == text.len() { return .None }
+    let second = std.bytes.find_byte(text, first + 1, text.len(), '\'')
+    if second == text.len() { return .None }
+    let bytes = std.enc.percent_decode_bytes(text[second + 1..text.len()]) ?? return .None
+    if std.bytes.eq_ignore_ascii_case(text, 0, first, "utf-8") { return .Some(bytes.into_str() ?? return .None) }
+    if !std.bytes.eq_ignore_ascii_case(text, 0, first, "iso-8859-1") { return .None }
+    let out = ""
+    for b in bytes { std.text.push_scalar(mut out, b.to_u32()) }
+    .Some(out)
+}

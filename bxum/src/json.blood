@@ -1,0 +1,174 @@
+/// JSON request and response bodies.
+namespace bxum
+
+/// A JSON body. As an extractor it wants `Content-Type: application/json` (or `application/*+json`)
+/// and decodes the body into `T`; as a response it writes `value` as JSON.
+///
+///     r.post("/users", { (body: bxum.Json<NewUser>) -> (bxum.StatusCode, bxum.Json<User>) =>
+///         (.Created, bxum.Json { value: create_user(db, body.value) })
+///     })
+///
+/// A body that is not JSON is rejected with `400`, and JSON of the wrong shape with `422`; the
+/// message names the bad field, as in `b[0].x`.
+pub struct Json<T: std.Json> { pub value: T }
+
+impl<T: std.Json> FromRequest for Json<T> {
+    fn from_request(mut req: Request) -> Json<T> fails { Rejection } {
+        let is_json = match req.headers.get("content-type") { .Some(ct) => is_json_content_type(ct), .None => false }
+        if !is_json {
+            fail Rejection.new(.MissingJsonContentType, "Expected request with `Content-Type: application/json`")
+        }
+        let body = req.take_body()?
+        Json.from_bytes<T>(body)?
+    }
+}
+
+impl<T: std.Json> IntoResponse for Json<T> {
+    fn into_response(move x: Json<T>) -> Response {
+        Response.of(std.text.into_bytes(std.json.encode(x.value)).into_vec(), "application/json")
+    }
+}
+
+/// Decodes one JSON value, with nothing but whitespace after it, into `T`.
+pub fn Json.from_bytes<T: std.Json>(bytes: [u8]) -> Json<T> fails { Rejection } {
+    match try std.json.decode_bytes<T>(bytes) {
+        .Ok(value) => Json { value },
+        .Err(bad) => fail json_rejection(bytes, bad, 0),
+    }
+}
+
+/// Whether a `Content-Type` value is `application/json` or `application/<name>+json`, in any case
+/// and with any parameters.
+pub fn is_json_content_type(value: str) -> bool {
+    let .Some(m) = find_media_type(value) else { return false }
+    std.bytes.eq_ignore_ascii_case(value, m.start, m.slash, "application")
+        && (std.bytes.eq_ignore_ascii_case(value, m.slash + 1, m.end, "json")
+            || (m.end - m.slash > 6 && std.bytes.eq_ignore_ascii_case(value, m.end - 5, m.end, "+json")))
+}
+
+/// Where the type and subtype of a media type such as `text/html; charset=utf-8` sit: `start..slash`
+/// and `slash + 1..end`; `params` is where the parameters start, at a `;` or the end.
+@derive(Copy)
+priv struct MediaType { start: u64, slash: u64, end: u64, params: u64 }
+
+/// Finds the type and subtype, which must be tokens.
+priv fn find_media_type(value: [u8]) -> Option<MediaType> {
+    let params = std.bytes.find_byte(value, 0, value.len(), ';')
+    let start: u64 = 0
+    while start < params && (value[start] == ' ' || value[start] == '\t') { start += 1 }
+    let end = params
+    while end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') { end -= 1 }
+    let slash = std.bytes.find_byte(value, start, end, '/')
+    if slash == end || !is_field_name(value[start..slash]) || !is_field_name(value[slash + 1..end]) { return .None }
+    .Some(MediaType { start, slash, end, params })
+}
+
+/// The rejection for `bad`, which decoding `src` failed with. The first error in the text decides,
+/// as in serde: a bad token before the value's shape went wrong is a syntax error (`400`), a value
+/// of the wrong shape in well-formed text so far is a data error (`422`). `line_base` is added to
+/// line numbers, for a document that is one line of a longer body.
+priv fn json_rejection(src: [u8], bad: std.json.Bad, line_base: u64) -> Rejection {
+    if json_syntax_error(src, bad) is .Some(first) {
+        let what = if first.found is .End {
+            "EOF while parsing a value"
+        } else if first.expected == "the end of the input" {
+            "trailing characters"
+        } else {
+            "expected ${first.expected}"
+        }
+        let at = std.json.skip_ws(src, first.at)
+        return Rejection.new(.JsonSyntax, "Failed to parse the request body as JSON: ${what}${json_where(src, at, line_base)}")
+    }
+    let path = json_path_to(src, bad.at)
+    let message = "Failed to deserialize the JSON body into the target type: "
+    if !path.is_empty() {
+        message.push(path)
+        message.push(": ")
+    }
+    if bad.found is .Missing {
+        // serde reports a missing field at the object's closing brace.
+        let end = bad.at
+        let at = if (try std.json.skip_value(src, mut end)) is .Ok(_) && end > 0 { end - 1 } else { bad.at }
+        message.push("missing field `${bad.field ?? ""}`${json_where(src, at, line_base)}")
+    } else {
+        message.push("invalid type: ${token_name(bad.found)}, expected ${bad.expected}${json_where(src, bad.at, line_base)}")
+    }
+    Rejection.new(.JsonData, message)
+}
+
+/// The first syntax error of `src`, when it comes no later than `bad`.
+priv fn json_syntax_error(src: [u8], bad: std.json.Bad) -> Option<std.json.Bad> {
+    if bad.found is .End | .Other { return .Some(bad.clone()) }
+    let at: u64 = 0
+    let first = match try std.json.skip_value(src, mut at) {
+        .Ok(_) => {
+            let end = std.json.skip_ws(src, at)
+            if end == src.len() { return .None }
+            std.json.Bad { at: end, expected: "the end of the input", found: .Other }
+        },
+        .Err(b) => b,
+    }
+    if std.json.skip_ws(src, first.at) <= std.json.skip_ws(src, bad.at) { .Some(first) } else { .None }
+}
+
+priv fn json_where(src: [u8], at: u64, line_base: u64) -> str {
+    let loc = std.json.Bad { at, expected: "" , found: .Other }.location(src)
+    " at line ${loc.line + line_base} column ${loc.column}"
+}
+
+priv fn token_name(t: std.json.Token) -> str {
+    match t {
+        .Str => "string",
+        .Number => "number",
+        .True | .False => "boolean",
+        .Null => "null",
+        .Open => "map",
+        .OpenList => "sequence",
+        .Close | .CloseList | .Comma | .Colon | .End | .Missing | .Other => "token",
+    }
+}
+
+/// The path from the root of `src` to the value that starts at `target`, as serde_path_to_error
+/// writes it: `b[0].x`, empty for the root. The text must be well-formed up to that value.
+priv fn json_path_to(src: [u8], target: u64) -> str {
+    let path = ""
+    let at = std.json.skip_ws(src, 0)
+    let depth: u64 = 0
+    while at < target && at < src.len() {
+        let open = src[at]
+        if open != '{' && open != '[' { break }
+        let p = std.json.skip_ws(src, at + 1)
+        let index: u64 = 0
+        let entered = false
+        while p <= target && p < src.len() && src[p] != '}' && src[p] != ']' {
+            let key = ""
+            if open == '{' {
+                key = std.json.get_str(src, mut p) ?? return path
+                p = std.json.skip_ws(src, p)
+                if p >= src.len() || src[p] != ':' { return path }
+                p = std.json.skip_ws(src, p + 1)
+            }
+            let end = p
+            let skipped = (try std.json.skip_value_at(src, mut end, depth + 1)) is .Ok(_)
+            if !skipped || end > target {
+                if open == '{' {
+                    if !path.is_empty() { path.push(".") }
+                    path.push(key)
+                } else {
+                    path.push("[")
+                    std.text.push_u64(mut path, index)
+                    path.push("]")
+                }
+                at = p
+                entered = true
+                break
+            }
+            p = std.json.skip_ws(src, end)
+            if p < src.len() && src[p] == ',' { p = std.json.skip_ws(src, p + 1) }
+            index += 1
+        }
+        if !entered { break }
+        depth += 1
+    }
+    path
+}

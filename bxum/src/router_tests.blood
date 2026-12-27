@@ -1,0 +1,60 @@
+namespace bxum
+
+priv struct TestDb { name: str }
+
+priv fn bump(mut req: Request, next: (mut Request) -> Response) -> Response {
+    let who = req.uri.path.clone()
+    let res = next(mut req)
+    res.headers.append("x-seen", who)
+    res
+}
+
+priv fn deny(mut _req: Request, _next: (mut Request) -> Response) -> Response { Response.new(.Unauthorized) }
+
+priv fn path_of(req: Request) -> str { "${req.uri.path} ${req.original_uri().path} ${req.matched_path() ?? "-"} ${req.nested_path() ?? "-"}" }
+
+priv fn tiny_app(mut r: Router, db: TestDb) needs { std.sys.Net } {
+    r.layer(bump, { mut r =>
+        r.on0(MethodFilter.GET, "/", { => "root" })
+        r.on(MethodFilter.GET, "/db/{id}", { (req: Request) -> str => "${db.name} ${req.path_params()[0].value}" })
+        r.on2(MethodFilter.POST, "/db/{id}", { (req: Request, _: ()) -> (StatusCode, str) => (.Created, path_of(req)) })
+        r.nest("/api/{v}", { mut r =>
+            r.on(MethodFilter.GET, "/", path_of)
+            r.on(MethodFilter.GET, "/x", path_of)
+            r.nest("/deep", { mut r =>
+                r.on(MethodFilter.ANY, "/y", path_of)
+                r.fallback({ (req: Request) -> str => "deep ${path_of(req)}" })
+            })
+            r.route_layer(deny, { mut r => r.on(MethodFilter.GET, "/locked", path_of) })
+        })
+        r.stream(MethodFilter.GET, "/feed", { (_: Request) -> Response => Response.new(.Ok) }, { req, mut w =>
+            let _ = w.send_raw(b"one ")
+            let _ = w.send_raw(req.uri.path)
+        })
+    })
+}
+
+priv fn ask(method: Method, target: str) -> str needs { std.sys.Net } {
+    let db = TestDb { name: "db" }
+    match try oneshot(Request.new(method, target), { mut r => tiny_app(mut r, db) }) {
+        .Ok(res) => "${res.status.as_u16()} ${res.text()}|${res.headers.get("x-seen") ?? "-"}|${res.headers.get("allow") ?? "-"}",
+        .Err(e) => "$e",
+    }
+}
+
+test "routes, scopes, misses and streams" {
+    provide { std.sys.Net.Live } {
+        assert ask(.Get, "/") == "200 root|/|-"
+        assert ask(.Get, "/db/7") == "200 db 7|/db/7|-"
+        assert ask(.Post, "/db/7") == "201 /db/7 /db/7 /db/{id} -|/db/7|-"
+        assert ask(.Delete, "/db/7") == "405 |/db/7|GET,HEAD,POST"
+        assert ask(.Get, "/nope") == "404 |/nope|-"
+        assert ask(.Get, "/api/1") == "200 / /api/1 /api/{v} /api/{v}|/api/1|-"
+        assert ask(.Get, "/api/1/x") == "200 /x /api/1/x /api/{v}/x /api/{v}|/api/1/x|-"
+        assert ask(.Put, "/api/1/deep/y") == "200 /y /api/1/deep/y /api/{v}/deep/y /api/{v}/deep|/api/1/deep/y|-"
+        assert ask(.Put, "/api/1/deep/z") == "200 deep /z /api/1/deep/z - /api/{v}/deep|/api/1/deep/z|-"
+        assert ask(.Get, "/api/1/locked") == "401 |/api/1/locked|-"
+        assert ask(.Post, "/api/1/locked") == "405 |/api/1/locked|GET,HEAD"
+        assert ask(.Get, "/feed") == "200 one /feed|/feed|-"
+    }
+}

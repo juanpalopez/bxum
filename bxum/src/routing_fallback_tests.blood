@@ -1,0 +1,234 @@
+namespace bxum
+
+// Ports of axum/src/routing/tests/fallback.rs.
+
+priv fn fallback_inner(mut r: Router) { r.fallback0({ => (StatusCode.NotFound, "inner") }) }
+
+priv fn fallback_outer(mut r: Router) { r.fallback0({ => (StatusCode.NotFound, "outer") }) }
+
+test "a fallback answers what no route takes" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.get0("/foo", { => () })
+            r.nest("/nest", { mut r => r.get0("/bar", { => () }) })
+            r.fallback0({ => "fallback" })
+        }
+        assert routing_ask(.Get, "/foo", { mut r => app(mut r) }) == "200 "
+        assert routing_ask(.Get, "/nest/bar", { mut r => app(mut r) }) == "200 "
+        assert routing_ask(.Get, "/does-not-exist", { mut r => app(mut r) }) == "200 fallback"
+        assert routing_ask(.Get, "/nest/nope", { mut r => app(mut r) }) == "200 fallback"
+    }
+}
+
+priv fn fallback_one(mut r: Router) { r.get0("/one", { => () }) }
+
+priv fn fallback_two(mut r: Router) { r.get0("/two", { => () }) }
+
+test "a fallback after merged routers" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            fallback_one(mut r)
+            fallback_two(mut r)
+            r.fallback0({ => "fallback" })
+        }
+        assert routing_ask(.Get, "/one", { mut r => app(mut r) }) == "200 "
+        assert routing_ask(.Get, "/two", { mut r => app(mut r) }) == "200 "
+        assert routing_ask(.Get, "/does-not-exist", { mut r => app(mut r) }) == "200 fallback"
+    }
+}
+
+test "a fallback borrows state" {
+    provide { std.sys.Net.Live } {
+        let state = "state"
+        assert routing_ask(.Get, "/does-not-exist", { mut r => r.fallback0({ => state.clone() }) }) == "200 state"
+        assert routing_ask(.Get, "/x", { mut r => r.fallback({ (req: Request) -> str => "$state ${req.uri.path}" }) }) == "200 state /x"
+    }
+}
+
+test "a nested router without a fallback uses the outer one" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.nest("/foo", { mut _r => () })
+            fallback_outer(mut r)
+        }
+        assert routing_ask(.Get, "/foo/bar", { mut r => app(mut r) }) == "404 outer"
+        let deep: fn(mut Router) -> () = { mut r =>
+            r.nest("/foo", { mut r => r.nest("/bar", { mut _r => () }) })
+            fallback_outer(mut r)
+        }
+        assert routing_ask(.Get, "/foo/bar/baz", { mut r => deep(mut r) }) == "404 outer"
+        let middle: fn(mut Router) -> () = { mut r =>
+            r.nest("/foo", { mut r =>
+                r.nest("/bar", { mut _r => () })
+                fallback_outer(mut r)
+            })
+        }
+        assert routing_ask(.Get, "/foo/bar/baz", { mut r => middle(mut r) }) == "404 outer"
+        assert routing_ask(.Get, "/elsewhere", { mut r => middle(mut r) }) == "404 "
+    }
+}
+
+priv fn fallback_both_app(mut r: Router) {
+    r.nest("/foo", { mut r =>
+        r.get0("/", { => () })
+        fallback_inner(mut r)
+    })
+    fallback_outer(mut r)
+}
+
+test "a nested fallback wins under its prefix" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/foo/bar", fallback_both_app) == "404 inner"
+        assert routing_ask(.Get, "/foo/not-found", fallback_both_app) == "404 inner"
+        assert routing_ask(.Get, "/foo/", fallback_both_app) == "404 inner"
+        assert routing_ask(.Get, "/foo", fallback_both_app) == "200 "
+        assert routing_ask(.Get, "/", fallback_both_app) == "404 outer"
+        assert routing_ask(.Get, "/foox", fallback_both_app) == "404 outer"
+    }
+}
+
+test "a nested fallback outranks outer captures under its prefix" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.get0("/{x}/{y}", { => "two segments" })
+            r.get0("/nest/literal", { => "literal" })
+            r.nest("/nest", { mut r => r.fallback0({ => "nested" }) })
+        }
+        assert routing_ask(.Get, "/a/b", { mut r => app(mut r) }) == "200 two segments"
+        assert routing_ask(.Get, "/nest/b", { mut r => app(mut r) }) == "200 nested"
+        assert routing_ask(.Get, "/nest/literal", { mut r => app(mut r) }) == "200 literal"
+    }
+}
+
+test "a nested fallback with a route of its own name conflicts" {
+    let wild = routing_error({ mut r =>
+        r.get0("/nest/{*rest}", { => () })
+        r.nest("/nest", { mut r => r.fallback0({ => () }) })
+    })
+    assert wild is .Some(.Conflict { .. })
+}
+
+priv fn fallback_never(mut _req: Request) -> Result<(), Response> { .Err(Response.new(.InternalServerError)) }
+
+test "the layers of a nested router without a fallback stay out of the outer fallback" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.nest("/foo", { mut r => r.map_request(fallback_never, { mut _r => () }) })
+            fallback_outer(mut r)
+        }
+        assert routing_ask(.Get, "/foo/bar", { mut r => app(mut r) }) == "404 outer"
+    }
+}
+
+test "a layer around the fallback wraps it" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/foo/bar"), { mut r =>
+            r.map_response({ mut res => res.headers.insert("x-from-fallback", "1") }, { mut r =>
+                r.nest("/foo", { mut _r => () })
+                fallback_outer(mut r)
+            })
+        })?
+        assert res.status == .NotFound
+        assert res.headers.get("x-from-fallback") == .Some("1")
+        assert res.text() == "outer"
+    }
+}
+
+test "merging leaves nested fallbacks alone (axum issue 2072)" {
+    provide { std.sys.Net.Live } {
+        let alone: fn(mut Router) -> () = { mut r => r.nest("/nested", fallback_inner) }
+        assert routing_ask(.Get, "/nested/does-not-exist", { mut r => alone(mut r) }) == "404 inner"
+        assert routing_ask(.Get, "/does-not-exist", { mut r => alone(mut r) }) == "404 "
+        let before: fn(mut Router) -> () = { mut r =>
+            r.nest("/nested", fallback_inner)
+            fallback_outer(mut r)
+        }
+        assert routing_ask(.Get, "/nested/does-not-exist", { mut r => before(mut r) }) == "404 inner"
+        assert routing_ask(.Get, "/does-not-exist", { mut r => before(mut r) }) == "404 outer"
+        let merged: fn(mut Router) -> () = { mut r =>
+            fallback_outer(mut r)
+            r.nest("/nested", fallback_inner)
+        }
+        assert routing_ask(.Get, "/nested/does-not-exist", { mut r => merged(mut r) }) == "404 inner"
+        assert routing_ask(.Get, "/does-not-exist", { mut r => merged(mut r) }) == "404 outer"
+        assert routing_ask(.Get, "/does-not-exist", fallback_outer) == "404 outer"
+    }
+}
+
+priv fn fallback_mna_app(mut r: Router) {
+    r.get0("/path", { => "path" })
+    r.get0("/", { => "test" })
+    r.any0("/", { => "index fallback" })
+    r.method_not_allowed_fallback0({ => (StatusCode.NotFound, "Not Found") })
+}
+
+test "a method-not-allowed fallback answers in place of 405" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Post, "/path", fallback_mna_app) == "404 Not Found"
+        assert routing_ask(.Get, "/path", fallback_mna_app) == "200 path"
+        // `any` beside the routes of a path is that path's own fallback (axum's `get(..).fallback(..)`).
+        assert routing_ask(.Post, "/", fallback_mna_app) == "200 index fallback"
+        assert routing_ask(.Get, "/nope", fallback_mna_app) == "404 "
+    }
+}
+
+test "a method-not-allowed fallback borrows state and takes extractors" {
+    provide { std.sys.Net.Live } {
+        let state = "state"
+        let app: fn(mut Router) -> () = { mut r => r.get0("/", { => "index" }) }
+        assert routing_ask(.Post, "/", { mut r =>
+            app(mut r)
+            r.method_not_allowed_fallback({ (req: Request) -> str => "$state ${req.method.as_str()}" })
+        }) == "200 state POST"
+    }
+}
+
+test "a 405 from a fallback gets the Allow header of the path" {
+    provide { std.sys.Net.Live } {
+        let plain: fn(mut Router) -> () = { mut r =>
+            r.get0("/", { => () })
+            r.method_not_allowed_fallback0({ => (StatusCode.MethodNotAllowed, "Method not allowed") })
+        }
+        assert routing_ask(.Delete, "/", { mut r => plain(mut r) }) == "405 Method not allowed allow=GET,HEAD"
+        let own: fn(mut Router) -> () = { mut r =>
+            r.get0("/", { => () })
+            r.any("/", { (req: Request) -> Response =>
+                if req.method is .Post { return IntoResponse.into_response("OK") }
+                IntoResponse.into_response((StatusCode.MethodNotAllowed, routing_with_headers([("allow", "GET,POST")], "Method not allowed")))
+            })
+        }
+        assert routing_ask(.Get, "/", { mut r => own(mut r) }) == "200 "
+        assert routing_ask(.Post, "/", { mut r => own(mut r) }) == "200 OK"
+        assert routing_ask(.Delete, "/", { mut r => own(mut r) }) == "405 Method not allowed allow=GET,POST"
+    }
+}
+
+test "nested routers inherit the kind of fallback they lack" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.nest("/a", { mut r =>
+                r.fallback0({ => "a not found" })
+                r.nest("/b", { mut r =>
+                    r.get0("/x", { => "x" })
+                    r.method_not_allowed_fallback0({ => "b wrong method" })
+                })
+            })
+            r.method_not_allowed_fallback0({ => "root wrong method" })
+            r.get0("/top", { => "top" })
+        }
+        assert routing_ask(.Get, "/a/b/nope", { mut r => app(mut r) }) == "200 a not found"
+        assert routing_ask(.Post, "/a/b/x", { mut r => app(mut r) }) == "200 b wrong method"
+        assert routing_ask(.Post, "/top", { mut r => app(mut r) }) == "200 root wrong method"
+        assert routing_ask(.Get, "/nope", { mut r => app(mut r) }) == "404 "
+    }
+}
+
+test "a fallback under a nest sees the stripped path and the prefix's captures" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r =>
+            r.nest("/{v}/api", { mut r => r.fallback({ (req: Request) -> str => "${req.uri.path} ${routing_params(req)}" }) })
+        }
+        assert routing_ask(.Get, "/v1/api/x/y", { mut r => app(mut r) }) == "200 /x/y v=v1"
+        assert routing_ask(.Get, "/v1/api", { mut r => app(mut r) }) == "200 / v=v1"
+    }
+}

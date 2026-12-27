@@ -1,0 +1,89 @@
+namespace bxum
+
+/// Takes the body, and turns the request away unless the body is a number.
+@derive(Copy)
+priv struct EitherNumber { n: u64 }
+impl FromRequest for EitherNumber {
+    fn from_request(mut req: Request) -> EitherNumber fails { Rejection } {
+        let bytes = req.take_body()?
+        let text = std.text.from_utf8_lossy(bytes)
+        let n: Option<u64> = try std.num.parse_u64(text)
+        match n {
+            .Some(n) => EitherNumber { n },
+            .None => fail Rejection.new(.Custom { status: .BadRequest }, "not a number"),
+        }
+    }
+}
+
+/// Takes the body as text.
+priv struct EitherText { text: str }
+impl FromRequest for EitherText {
+    fn from_request(mut req: Request) -> EitherText fails { Rejection } {
+        EitherText { text: std.text.from_utf8_lossy(req.take_body()?) }
+    }
+}
+
+/// A header, without touching the body.
+priv struct EitherHeader { value: str }
+impl FromRequest for EitherHeader {
+    fn from_request(mut req: Request) -> EitherHeader fails { Rejection } {
+        match req.headers.get("x-a") {
+            .Some(v) => EitherHeader { value: v.to_owned() },
+            .None => fail Rejection.new(.MissingHeader, "Header of type `x-a` was missing"),
+        }
+    }
+}
+
+priv fn either_show(e: Either<EitherNumber, EitherText>) -> str {
+    match e { .E1(v) => "number ${v.n}", .E2(v) => "text ${v.text}" }
+}
+
+test "the first choice that takes the request wins" {
+    let req = Request.new(.Post, "/").with_body(b"42")
+    assert either_show(Either.from_request(mut req)?) == "number 42"
+}
+
+test "a later choice still gets the body an earlier one took" {
+    let req = Request.new(.Post, "/").with_body(b"hello")
+    assert either_show(Either.from_request(mut req)?) == "text hello"
+}
+
+test "the last choice's rejection is the answer" {
+    let req = Request.new(.Post, "/").with_body(b"x")
+    match try FromRequest.from_request<Either3<EitherNumber, EitherHeader, EitherHeader>>(mut req) {
+        .Ok(_) => assert false,
+        .Err(r) => assert r.message == "Header of type `x-a` was missing",
+    }
+}
+
+test "either of three and four" {
+    let req = Request.new(.Post, "/").with_header("x-a", "h").with_body(b"text")
+    let e3 = FromRequest.from_request<Either3<EitherNumber, EitherHeader, EitherText>>(mut req)?
+    assert e3 is .E2(h) && h.value == "h"
+    let req = Request.new(.Post, "/").with_body(b"text")
+    let e4 = FromRequest.from_request<Either4<EitherNumber, EitherHeader, EitherHeader, EitherText>>(mut req)?
+    assert e4 is .E4(t) && t.text == "text"
+}
+
+test "an either answers with the response it holds" {
+    let a: Either<str, StatusCode> = .E1("one")
+    assert a.into_response().text() == "one"
+    let b: Either<str, StatusCode> = .E2(.Accepted)
+    assert b.into_response().status == .Accepted
+    let c: Either3<str, StatusCode, Vec<u8>> = .E3(b"raw".to_vec())
+    let res = c.into_response()
+    assert res.text() == "raw" && res.headers.get("content-type") == .Some("application/octet-stream")
+    let d: Either4<str, str, str, StatusCode> = .E4(.NoContent)
+    assert d.into_response().status == .NoContent
+}
+
+priv fn either_app(mut r: Router) {
+    r.on(MethodFilter.POST, "/", either_show)
+}
+
+test "an either serves as a handler parameter" {
+    provide { std.sys.Net.Live } {
+        assert oneshot(Request.new(.Post, "/").with_body(b"7"), either_app)?.text() == "number 7"
+        assert oneshot(Request.new(.Post, "/").with_body(b"seven"), either_app)?.text() == "text seven"
+    }
+}

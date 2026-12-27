@@ -1,0 +1,162 @@
+namespace bxum
+
+priv struct HandlerPath { text: str }
+impl FromRequest for HandlerPath {
+    fn from_request(mut req: Request) -> HandlerPath fails { Rejection } { HandlerPath { text: req.uri.path.clone() } }
+}
+
+priv struct HandlerMethod { text: str }
+impl FromRequest for HandlerMethod {
+    fn from_request(mut req: Request) -> HandlerMethod fails { Rejection } { HandlerMethod { text: req.method.as_str().to_owned() } }
+}
+
+priv struct HandlerToken { text: str }
+impl FromRequest for HandlerToken {
+    fn from_request(mut req: Request) -> HandlerToken fails { Rejection } {
+        match req.headers.get("x-token") {
+            .Some(v) => HandlerToken { text: v.to_owned() },
+            .None => fail Rejection.new(.MissingHeader, "Header of type `x-token` was missing"),
+        }
+    }
+}
+
+@derive(Copy)
+priv struct HandlerMissing { code: u64 }
+impl IntoResponse for HandlerMissing {
+    fn into_response(move x: HandlerMissing) -> Response { IntoResponse.into_response((StatusCode.NotFound, "missing ${x.code}")) }
+}
+
+priv enum HandlerError { Locked, Invalid { field: str }, Pair(u64, u64) }
+impl IntoResponse for HandlerError {
+    fn into_response(move x: HandlerError) -> Response {
+        match x {
+            .Locked => Response.new(.Forbidden),
+            .Invalid { field } => IntoResponse.into_response((StatusCode.UnprocessableEntity, "invalid ${field}")),
+            .Pair(a, b) => IntoResponse.into_response((StatusCode.Conflict, "pair $a $b")),
+        }
+    }
+}
+
+priv struct HandlerHits { n: u64, name: str }
+
+// debug_handler/pass/multiple_extractors.rs, with an error the function fails with.
+@derive(Handler)
+priv fn handler_show(path: HandlerPath, method: HandlerMethod, token: HandlerToken) -> str fails { HandlerMissing } {
+    if token.text == "none" { fail HandlerMissing { code: 4 } }
+    "${method.text} ${path.text} ${token.text}"
+}
+
+// Several error types: all but the last are taken apart and built again in the `catch`.
+@derive(Handler)
+priv fn handler_errors(token: HandlerToken) -> (StatusCode, str) fails { HandlerError, HandlerMissing, Rejection } {
+    match token.text {
+        "locked" => fail HandlerError.Locked,
+        "invalid" => fail HandlerError.Invalid { field: "name" },
+        "pair" => fail HandlerError.Pair(1, 2),
+        "missing" => fail HandlerMissing { code: 9 },
+        "rejected" => fail Rejection.new(.InvalidHeader, "bad token"),
+        _ => (StatusCode.Created, token.text.clone()),
+    }
+}
+
+// debug_handler/pass/mut_extractor.rs reads as state here: `mut` marks the app's state.
+@derive(Handler)
+priv fn handler_bump(mut hits: HandlerHits, @Handler(state: true) step: u64, path: HandlerPath) -> str {
+    hits.n += step
+    "${hits.name} ${hits.n} ${path.text}"
+}
+
+// debug_handler/pass/request_last.rs: the request itself comes last.
+@derive(Handler)
+priv fn handler_request_last(method: HandlerMethod, req: Request) -> str { "${method.text} ${req.uri.path}" }
+
+// debug_handler/pass/impl_into_response.rs and a function without parameters.
+@derive(Handler)
+priv fn handler_hi() -> str { "hi!" }
+
+// A `move` parameter is read and handed over.
+@derive(Handler)
+priv fn handler_move(move path: HandlerPath) -> str { let HandlerPath { text } = move path; text }
+
+// The example of `derive_handler.blood`, with `Path` and `Query`.
+@derive(Handler)
+priv fn handler_update(id: Path<u64>, q: Query<Vec<(str, str)>>) -> str fails { HandlerMissing } {
+    if id.value == 0 { fail HandlerMissing { code: 0 } }
+    "${id.value} ${q.value.len()}"
+}
+
+// The unit result answers 200 with no body.
+@derive(Handler)
+priv fn handler_unit(_path: HandlerPath) {}
+
+// debug_handler/pass/result_impl_into_response.rs
+@derive(Handler)
+priv fn handler_result(token: HandlerToken) -> Result<str, StatusCode> {
+    if token.text == "ok" { .Ok("fine") } else { .Err(.ImATeapot) }
+}
+
+// `needs` carries over to the written function.
+@derive(Handler)
+priv fn handler_clock(_path: HandlerPath) -> str needs { std.sys.Clock } { "${std.sys.Clock.now()}" }
+
+priv fn handler_app(mut r: Router, mut hits: HandlerHits) needs { std.sys.Clock } {
+    r.handle(MethodFilter.GET, "/show/{x}", Handler_for_handler_show)
+    r.handle(MethodFilter.GET, "/errors", Handler_for_handler_errors)
+    r.handle(MethodFilter.POST, "/bump/{x}", { mut req => Handler_for_handler_bump(mut hits, 2, mut req) })
+    r.handle(MethodFilter.PUT, "/last", Handler_for_handler_request_last)
+    r.handle(MethodFilter.GET, "/hi", Handler_for_handler_hi)
+    r.handle(MethodFilter.GET, "/move", Handler_for_handler_move)
+    r.handle(MethodFilter.PUT, "/users/{id}", Handler_for_handler_update)
+    r.handle(MethodFilter.GET, "/unit", Handler_for_handler_unit)
+    r.handle(MethodFilter.GET, "/result", Handler_for_handler_result)
+    r.handle(MethodFilter.GET, "/clock", Handler_for_handler_clock)
+}
+
+priv fn handler_ask(method: Method, target: str, token: str, mut hits: HandlerHits) -> str needs { std.sys.Net, std.sys.Clock } {
+    let req = Request.new(method, target)
+    if !token.is_empty() { req = req.with_header("x-token", token) }
+    match try oneshot(move req, { mut r => handler_app(mut r, mut hits) }) {
+        .Ok(res) => "${res.status.as_u16()} ${res.text()}",
+        .Err(e) => "$e",
+    }
+}
+
+test "a derived handler extracts, calls and answers" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let hits = HandlerHits { n: 0, name: "hits" }
+        assert handler_ask(.Get, "/show/1", "t", mut hits) == "200 GET /show/1 t"
+        assert handler_ask(.Get, "/show/1", "", mut hits) == "400 Header of type `x-token` was missing"
+        assert handler_ask(.Get, "/show/1", "none", mut hits) == "404 missing 4"
+        assert handler_ask(.Put, "/last", "", mut hits) == "200 PUT /last"
+        assert handler_ask(.Get, "/hi", "", mut hits) == "200 hi!"
+        assert handler_ask(.Get, "/move", "", mut hits) == "200 /move"
+        assert handler_ask(.Put, "/users/5?a=1", "", mut hits) == "200 5 1"
+        assert handler_ask(.Put, "/users/0", "", mut hits) == "404 missing 0"
+        assert handler_ask(.Put, "/users/z", "", mut hits) == "400 Invalid URL: Cannot parse `z` to a `u64`"
+        assert handler_ask(.Get, "/unit", "", mut hits) == "200 "
+        assert handler_ask(.Get, "/result", "ok", mut hits) == "200 fine"
+        assert handler_ask(.Get, "/result", "no", mut hits) == "418 "
+        assert handler_ask(.Get, "/clock", "", mut hits) == "200 0"
+    }
+}
+
+test "a derived handler answers each error it fails with" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let hits = HandlerHits { n: 0, name: "hits" }
+        assert handler_ask(.Get, "/errors", "fine", mut hits) == "201 fine"
+        assert handler_ask(.Get, "/errors", "locked", mut hits) == "403 "
+        assert handler_ask(.Get, "/errors", "invalid", mut hits) == "422 invalid name"
+        assert handler_ask(.Get, "/errors", "pair", mut hits) == "409 pair 1 2"
+        assert handler_ask(.Get, "/errors", "missing", mut hits) == "404 missing 9"
+        assert handler_ask(.Get, "/errors", "rejected", mut hits) == "400 bad token"
+    }
+}
+
+test "state comes first and is not read from the request" {
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed } {
+        let hits = HandlerHits { n: 0, name: "hits" }
+        assert handler_ask(.Post, "/bump/a", "", mut hits) == "200 hits 2 /bump/a"
+        assert handler_ask(.Post, "/bump/b", "", mut hits) == "200 hits 4 /bump/b"
+        assert hits.n == 4
+    }
+}

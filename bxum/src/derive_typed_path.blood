@@ -1,0 +1,264 @@
+/// Typed paths: a struct that is both a route's pattern and the values of its captures.
+///
+///     @derive(bxum.TypedPath)
+///     @bxum.TypedPath("/users/{id}/teams/{team}")
+///     struct TeamPath { id: u64, team: str }
+///
+///     r.typed_get({ (p: TeamPath) -> str => "${p.id} ${p.team}" })
+///     let uri = bxum.TypedPath.to_uri(TeamPath { id: 1, team: "a b" })   // "/users/1/teams/a%20b"
+///
+/// The deriver writes [[TypedPath]] and [[FromRequest]]. Every capture must name a field and every
+/// field must be captured, which is checked at compile time; fields are [[FromParam]]. A struct
+/// without fields takes a path without captures, and turns away (404) a request whose path is not
+/// that one.
+namespace bxum
+
+/// What `@bxum.TypedPath(..)` sets on the struct.
+pub struct TypedPath.Attrs {
+    /// The route pattern, as [[Router.on]] takes it.
+    pub path: str = "",
+}
+
+/// A route pattern that a type fills in: see the top of this file.
+@deriver(
+    derive_typed_path,
+    attrs: TypedPath.Attrs,
+    outputs: ["default", "impl FromRequest for {T}"],
+    uses: [FromRequest, ParamList, TypedPath.read_params, TypedPath.read_capture, TypedPath.check_path, TypedPath.push_text, TypedPath.push_capture, TypedPath.push_rest],
+)
+pub trait TypedPath {
+    /// The route pattern, such as `/users/{id}`.
+    fn path_pattern() -> str
+    /// The path with the captures filled in, percent-encoded.
+    fn to_uri(x: Self) -> str
+}
+
+/// Writes [[TypedPath]] and [[FromRequest]] for a struct with `@derive(bxum.TypedPath)`.
+@budget(max_steps: 4000000)
+priv fn derive_typed_path(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { typed_path_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// A piece of a route pattern: text as it is sent, or a capture.
+priv enum PatternPiece {
+    Text { text: str },
+    Capture { name: str, is_rest: bool },
+}
+
+priv fn typed_path_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "bxum.TypedPath")?
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "`bxum.TypedPath` derives for a struct that is not `linear`" },
+    }
+    let pattern = std.meta.attr_str(std.meta.def_attrs(s, s.target), "path", "")?
+    if pattern.is_empty() {
+        fail std.meta.Refused { field: "", reason: "missing path: write `@bxum.TypedPath(\"/foo/bar\")` on the struct" }
+    }
+    let tree = PathTree.new()
+    if (try tree.insert(pattern)) is .Err(e) {
+        let why = match e { .BadPattern { reason, .. } => reason, _ => "it is not a route pattern" }
+        fail std.meta.Refused { field: "", reason: "the path `${pattern}` is refused: ${why}" }
+    }
+    let pieces = pattern_pieces(pattern)
+    check_captures(pattern, pieces, fields)?
+
+    let b = std.meta.builder(s)
+    let self_t = std.meta.push_ty(mut b, .SelfType)
+    let str_t = std.meta.push_ty(mut b, .Str)
+    let from_request = std.meta.declared_use(s, "bxum.FromRequest")?
+    let path_pattern = std.meta.ImplFn { name: "path_pattern", overflow: .Default, body: std.meta.str_lit(mut b, pattern) }
+    let to_uri = std.meta.ImplFn { name: "to_uri", overflow: .Default, body: to_uri_body(s, mut b, pieces, str_t)? }
+    let read = std.meta.ImplFn { name: "from_request", overflow: .Default, body: from_request_body(s, mut b, pieces, fields)? }
+    std.meta.items(b, [
+        .Impl { trait_def: s.trait_def, self_type: self_t, fns: [path_pattern, to_uri] },
+        .Impl { trait_def: from_request, self_type: self_t, fns: [read] },
+    ])
+}
+
+/// Splits a pattern that [[PathTree.insert]] took into text and captures; `{{` and `}}` become
+/// braces.
+priv fn pattern_pieces(pattern: str) -> Vec<PatternPiece> {
+    let pieces: Vec<PatternPiece> = []
+    let text = ""
+    let at: u64 = 0
+    while at < pattern.len() {
+        let c = pattern.byte(at)
+        let doubled = at + 1 < pattern.len() && pattern.byte(at + 1) == c
+        if (c == '{' || c == '}') && doubled {
+            text.push(if c == '{' { "{" } else { "}" })
+            at += 2
+        } else if c == '{' {
+            let end = std.bytes.find_byte(pattern, at, pattern.len(), '}')
+            if !text.is_empty() { pieces.push(.Text { text: std.mem.take(mut text) }) }
+            let is_rest = pattern.byte(at + 1) == '*'
+            let from = if is_rest { at + 2 } else { at + 1 }
+            pieces.push(.Capture { name: pattern[from..end].clone(), is_rest })
+            at = end + 1
+        } else {
+            let end = at + 1
+            while end < pattern.len() && pattern.byte(end) != '{' && pattern.byte(end) != '}' { end += 1 }
+            text.push(pattern[at..end])
+            at = end
+        }
+    }
+    if !text.is_empty() { pieces.push(.Text { text }) }
+    pieces
+}
+
+priv fn check_captures(pattern: str, pieces: Vec<PatternPiece>, fields: Vec<std.meta.Field>) fails { std.meta.Refused } {
+    let names: Set<str> = Set.new()
+    for p in pieces {
+        let .Capture { name, .. } = p else { continue }
+        if !names.insert(name.clone()) {
+            fail std.meta.Refused { field: "", reason: "the path `${pattern}` captures `${name}` twice" }
+        }
+        if !fields.any({ f => f.name == name }) {
+            fail std.meta.Refused { field: "", reason: "the path `${pattern}` captures `${name}`, but the struct has no field `${name}`" }
+        }
+    }
+    for f in fields {
+        if !names.contains(f.name) {
+            fail std.meta.Refused { field: f.name.clone(), reason: "the path `${pattern}` has no capture `{${f.name}}` for the field `${f.name}`" }
+        }
+    }
+}
+
+/// `let out = ""`, the pieces pushed in order, then `out`.
+priv fn to_uri_body(s: std.meta.Schema, mut b: std.meta.Builder, pieces: Vec<PatternPiece>, str_t: std.meta.Ty) -> std.meta.Expr fails { std.meta.Refused } {
+    let push_text = std.meta.declared_use(s, "bxum.TypedPath.push_text")?
+    let push_capture = std.meta.declared_use(s, "bxum.TypedPath.push_capture")?
+    let push_rest = std.meta.declared_use(s, "bxum.TypedPath.push_rest")?
+    let x = std.meta.param(mut b, 0)
+    let out = std.meta.local(mut b, "bxum_uri")
+    let steps: Vec<std.meta.Step> = [.Let { name: "bxum_uri", ty: str_t, value: std.meta.str_lit(mut b, "") }]
+    for p in pieces {
+        let call = match p {
+            .Text { text } => {
+                let lit = std.meta.str_lit(mut b, text)
+                std.meta.fn_call(mut b, push_text, [std.meta.inout_arg(out), std.meta.read_arg(lit)])
+            },
+            .Capture { name, is_rest } => {
+                let value = std.meta.field_expr(mut b, x, name)
+                std.meta.fn_call(mut b, if is_rest { push_rest } else { push_capture }, [std.meta.inout_arg(out), std.meta.read_arg(value)])
+            },
+        }
+        steps.push(.Do { expr: call })
+    }
+    std.meta.seq(mut b, steps, out)
+}
+
+/// Each field read from its capture, or for a struct without fields the path checked.
+priv fn from_request_body(s: std.meta.Schema, mut b: std.meta.Builder, pieces: Vec<PatternPiece>, fields: Vec<std.meta.Field>) -> std.meta.Expr fails { std.meta.Refused } {
+    let req = std.meta.param(mut b, 0)
+    let target = s.target
+    if fields.is_empty() {
+        let check = std.meta.declared_use(s, "bxum.TypedPath.check_path")?
+        let path = ""
+        for p in pieces { if p is .Text { text } { path.push(text) } }
+        let lit = std.meta.str_lit(mut b, path)
+        let call = std.meta.fn_call(mut b, check, [std.meta.read_arg(req), std.meta.read_arg(lit)])
+        let checked = std.meta.push_expr(mut b, .Propagate { value: call })
+        return std.meta.seq(mut b, [.Do { expr: checked }], std.meta.quote_record(mut b, target, []))
+    }
+    let read_params = std.meta.declared_use(s, "bxum.TypedPath.read_params")?
+    let read_capture = std.meta.declared_use(s, "bxum.TypedPath.read_capture")?
+    let list_call = std.meta.fn_call(mut b, read_params, [std.meta.read_arg(req)])
+    let list_t = std.meta.named_ty(mut b, std.meta.declared_use(s, "bxum.ParamList")?)
+    let list = std.meta.local(mut b, "bxum_params")
+    let steps: Vec<std.meta.Step> = [.Let { name: "bxum_params", ty: list_t, value: std.meta.push_expr(mut b, .Propagate { value: list_call }) }]
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let name = std.meta.str_lit(mut b, f.name)
+        let call = std.meta.push_expr(mut b, .Call {
+            callee: read_capture,
+            type_args: [f.ty],
+            has_member: false,
+            member: "",
+            args: [std.meta.read_arg(list), std.meta.read_arg(name)],
+        })
+        let local = std.meta.numbered("bxum_capture_", i)
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, local) })
+        steps.push(.Let { name: local, ty: f.ty, value: std.meta.push_expr(mut b, .Propagate { value: call }) })
+    }
+    let tail = std.meta.quote_record(mut b, target, inits)
+    std.meta.seq(mut b, steps, tail)
+}
+
+/// The captures of the matched route, percent-decoded as [[Path]] decodes them; for
+/// `@derive(bxum.TypedPath)`.
+pub fn TypedPath.read_params(req: Request) -> ParamList fails { Rejection } { decode_path_params(req, "Invalid URL: ")? }
+
+/// Reads the capture `name` into a `T`, rejecting as [[Path]] does; for `@derive(bxum.TypedPath)`.
+pub fn TypedPath.read_capture<T: FromParam>(params: ParamList, name: str) -> T from {} fails { Rejection } {
+    for p in params.pairs {
+        if p.name != name { continue }
+        return match try T.from_param(p.value) {
+            .Ok(v) => v,
+            .Err(e) => fail Rejection.new(.InvalidPathParams, path_message(e.at_field(name))),
+        }
+    }
+    fail Rejection.new(.InvalidPathParams, path_message(ParamError { name: name.clone(), message: "missing field `$name`" }))
+}
+
+/// Turns away (404) a request whose path is not `path`; for a typed path without captures.
+pub fn TypedPath.check_path(req: Request, path: str) fails { Rejection } {
+    if req.uri.path != path { fail Rejection.new(.Custom { status: .NotFound }, "") }
+}
+
+/// Appends literal text of a pattern; for `@derive(bxum.TypedPath)`.
+pub fn TypedPath.push_text(mut out: str, text: str) { out.push(text) }
+
+/// Appends a capture's value as one percent-encoded segment; for `@derive(bxum.TypedPath)`.
+pub fn TypedPath.push_capture<T: FromParam>(mut out: str, value: T) {
+    std.enc.push_percent(mut out, T.to_param(value), .Component)
+}
+
+/// Appends a `{*rest}` capture's value, percent-encoded with its slashes kept; for
+/// `@derive(bxum.TypedPath)`.
+pub fn TypedPath.push_rest<T: FromParam>(mut out: str, value: T) {
+    std.enc.push_percent(mut out, T.to_param(value), .Path)
+}
+
+/// Appends `params` to `uri` as a query, after `?` or, when `uri` has a query already, `&`.
+/// Parameters that write nothing leave `uri` as it was.
+pub fn append_query<Q: Params>(mut uri: str, params: Q) {
+    let list = ParamList {}
+    Q.to_params(params, mut list)
+    if list.pairs.is_empty() { return }
+    let q = std.bytes.find_byte(uri, 0, uri.len(), '?')
+    if q == uri.len() { uri.push("?") } else if q + 1 < uri.len() { uri.push("&") }
+    for i in 0..list.pairs.len() {
+        if i > 0 { uri.push("&") }
+        std.enc.push_percent(mut uri, list.pairs[i].name, .Form)
+        uri.push("=")
+        std.enc.push_percent(mut uri, list.pairs[i].value, .Form)
+    }
+}
+
+/// Answers `methods` on the pattern of `P` with `handler`, whose one extractor is the typed path.
+pub fn Router.typed_on<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, methods: MethodFilter, handler: P -> R) {
+    r.on(methods, TypedPath.path_pattern<P>(), handler)
+}
+
+/// Like [[Router.typed_on]], for a handler with a second extractor after the typed path.
+pub fn Router.typed_on2<P: TypedPath + FromRequest, B: FromRequest, R: IntoResponse>(mut r: Router, methods: MethodFilter, handler: (P, B) -> R) {
+    r.on2(methods, TypedPath.path_pattern<P>(), handler)
+}
+
+/// `GET` on the pattern of `P` (see [[Router.typed_on]]).
+pub fn Router.typed_get<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, handler: P -> R) { r.typed_on(MethodFilter.GET, handler) }
+
+/// `POST` on the pattern of `P` (see [[Router.typed_on]]).
+pub fn Router.typed_post<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, handler: P -> R) { r.typed_on(MethodFilter.POST, handler) }
+
+/// `PUT` on the pattern of `P` (see [[Router.typed_on]]).
+pub fn Router.typed_put<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, handler: P -> R) { r.typed_on(MethodFilter.PUT, handler) }
+
+/// `DELETE` on the pattern of `P` (see [[Router.typed_on]]).
+pub fn Router.typed_delete<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, handler: P -> R) { r.typed_on(MethodFilter.DELETE, handler) }
+
+/// `PATCH` on the pattern of `P` (see [[Router.typed_on]]).
+pub fn Router.typed_patch<P: TypedPath + FromRequest, R: IntoResponse>(mut r: Router, handler: P -> R) { r.typed_on(MethodFilter.PATCH, handler) }

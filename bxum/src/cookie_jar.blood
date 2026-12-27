@@ -1,0 +1,294 @@
+/// Cookie jars, as axum-extra has them: what the request sent, and the changes the response sends
+/// back as `Set-Cookie` fields.
+namespace bxum
+
+priv struct JarEntry { cookie: Cookie, removed: bool }
+
+/// The cookies of a request, and the changes made to them. As a response part it sends only the
+/// changes.
+///
+///     r.on(MethodFilter.GET, "/login", { (jar: bxum.CookieJar) -> bxum.CookieJar =>
+///         let out = jar.clone()
+///         out.add(bxum.Cookie.new("session", "abc").with_http_only(true))
+///         out
+///     })
+pub struct CookieJar {
+    priv original: Vec<Cookie> = [],
+    priv delta: Vec<JarEntry> = [],
+}
+
+pub fn CookieJar.new() -> CookieJar { CookieJar {} }
+
+/// The cookies of the `Cookie` headers. Of several with one name, the first (the most specific
+/// one, as browsers send them) is kept.
+pub fn CookieJar.from_headers(headers: HeaderMap) -> CookieJar {
+    let jar = CookieJar {}
+    for c in move Cookie.read_all(headers) {
+        if jar.get(c.name) is .None { jar.add_original(c) }
+    }
+    jar
+}
+
+impl FromRequest for CookieJar {
+    fn from_request(mut req: Request) -> CookieJar fails { Rejection } { CookieJar.from_headers(req.headers) }
+}
+
+/// The cookie named `name`, unless it was removed.
+pub fn CookieJar.get(j: CookieJar, name: str) -> Option<view Cookie> {
+    for e in j.delta {
+        if e.cookie.name == name { return if e.removed { .None } else { .Some(e.cookie) } }
+    }
+    for c in j.original { if c.name == name { return .Some(c) } }
+    .None
+}
+
+/// Adds `c`, or replaces the cookie of its name; the response sets it.
+pub fn CookieJar.add(mut j: CookieJar, move c: Cookie) { j.put(JarEntry { cookie: c, removed: false }) }
+
+/// Removes the cookie named like `c`. One the request sent is sent back as a removal cookie
+/// with `c`'s path and domain; one added since is only forgotten.
+pub fn CookieJar.remove(mut j: CookieJar, move c: Cookie) {
+    if j.original.any({ o => o.name == c.name }) {
+        j.put(JarEntry { cookie: c.into_removal(), removed: true })
+    } else {
+        j.delta.retain({ e => e.cookie.name != c.name })
+    }
+}
+
+/// The cookies the jar holds now: those added, then those of the request still there.
+pub fn CookieJar.cookies(j: CookieJar) -> Vec<Cookie> {
+    let out = [e.cookie.clone() for e in j.delta if !e.removed]
+    for c in j.original {
+        if !j.delta.any({ e => e.cookie.name == c.name }) { out.push(c.clone()) }
+    }
+    out
+}
+
+priv fn CookieJar.add_original(mut j: CookieJar, move c: Cookie) {
+    j.original.retain({ o => o.name != c.name })
+    j.original.push(c)
+}
+
+priv fn CookieJar.put(mut j: CookieJar, move e: JarEntry) {
+    for i in 0..j.delta.len() {
+        if j.delta[i].cookie.name == e.cookie.name {
+            j.delta[i] = e
+            return
+        }
+    }
+    j.delta.push(e)
+}
+
+/// Appends a `Set-Cookie` field per change. A cookie that cannot be written refuses the response.
+priv fn CookieJar.send(j: CookieJar, mut r: Response) {
+    for e in j.delta {
+        match try e.cookie.to_set_cookie() {
+            .Ok(v) => r.headers.append("set-cookie", v),
+            .Err(_) => r.headers.refuse(),
+        }
+    }
+}
+
+impl IntoResponseParts for CookieJar { fn apply(move x: CookieJar, mut r: Response) { x.send(mut r) } }
+
+impl IntoResponse for CookieJar { fn into_response(move x: CookieJar) -> Response { IntoResponse.into_response((x, ())) } }
+
+/// The fewest bytes a [[CookieKey]] is made from.
+pub const COOKIE_KEY_MIN_LEN: u64 = 64
+
+/// What [[CookieKey]]'s two keys are expanded with.
+priv const COOKIE_KEYS_INFO: str = "COOKIE;SIGNED:HMAC-SHA256;PRIVATE:AEAD-AES-256-GCM"
+
+/// The keys of [[SignedCookieJar]] and [[PrivateCookieJar]]: an HMAC-SHA256 key and an
+/// AES-256-GCM key, both derived with HKDF-SHA256 from one secret.
+pub struct CookieKey { priv signing: [u8; 32], priv encryption: [u8; 32] }
+
+/// Derives the keys from `secret`, which must be at least [[COOKIE_KEY_MIN_LEN]] random bytes.
+pub fn CookieKey.from_bytes(secret: [u8]) -> CookieKey fails { CookieError } {
+    if secret.len() < COOKIE_KEY_MIN_LEN { fail .ShortKey { len: secret.len() } }
+    let prk = std.crypto.hkdf_sha256_extract("", secret)
+    let both = std.crypto.hkdf_sha256_expand(prk, COOKIE_KEYS_INFO, 64) ?? fail .ShortKey { len: 0 }
+    let key = CookieKey { signing: [0u8; 32], encryption: [0u8; 32] }
+    for i in 0..32 {
+        key.signing[i] = both[i]
+        key.encryption[i] = both[i + 32]
+    }
+    std.mem.volatile_zero(mut both)
+    key
+}
+
+/// A key from [[COOKIE_KEY_MIN_LEN]] fresh random bytes.
+pub fn CookieKey.generate() -> CookieKey needs { std.sys.Random } fails { CookieError } {
+    let secret = std.sys.Random.bytes(COOKIE_KEY_MIN_LEN) ?? fail .NoRandom
+    CookieKey.from_bytes(secret)?
+}
+
+/// Length of a base64 HMAC-SHA256 tag.
+priv const SIGNED_TAG_LEN: u64 = 44
+
+priv fn signed_tag(key: CookieKey, name: str, value: str) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(key.signing)
+    mac.update(name)
+    mac.update("=")
+    mac.update(value)
+    mac.finish()
+}
+
+/// `value` with its tag before it. The tag covers the name too, so the value cannot be moved to
+/// another cookie.
+priv fn sign_value(key: CookieKey, name: str, value: str) -> str {
+    let out = std.enc.base64_str(signed_tag(key, name, value), .Standard)
+    out.push(value)
+    out
+}
+
+priv fn verify_value(key: CookieKey, name: str, signed: str) -> Option<str> {
+    if signed.len() < SIGNED_TAG_LEN { return .None }
+    let bytes: [u8] = signed
+    let tag = std.enc.base64_decode_vec(bytes[0..SIGNED_TAG_LEN], .Standard) ?? return .None
+    if tag.len() != 32 || !signed.is_char_boundary(SIGNED_TAG_LEN) { return .None }
+    let value: view str = signed[SIGNED_TAG_LEN..]
+    if !std.crypto.ct_eq_fixed(signed_tag(key, name, value), tag) { return .None }
+    .Some(value.to_owned())
+}
+
+/// Base64 of a fresh nonce, the ciphertext and the tag; the name is the associated data.
+priv fn seal_value(key: CookieKey, name: str, value: str) -> str needs { std.sys.Random } fails { CookieError } {
+    let nonce = std.sys.Random.bytes(std.crypto.AEAD_NONCE_LEN) ?? fail .NoRandom
+    let sealed = std.bytes.Bytes.with_capacity(nonce.len() + value.len() + std.crypto.AEAD_TAG_LEN)
+    sealed.push_bytes(nonce)
+    std.crypto.aes_gcm_seal(key.encryption, nonce, name, value, mut sealed) ?? fail .TooLong
+    std.enc.base64_str(sealed.view_of(), .Standard)
+}
+
+priv fn open_value(key: CookieKey, name: str, sealed: str) -> Option<str> {
+    let data = std.enc.base64_decode_vec(sealed, .Standard) ?? return .None
+    if data.len() <= std.crypto.AEAD_NONCE_LEN { return .None }
+    let plain = std.bytes.Bytes.new()
+    let nonce = data.view_of()[0..std.crypto.AEAD_NONCE_LEN]
+    std.crypto.aes_gcm_open(key.encryption, nonce, name, data.view_of()[std.crypto.AEAD_NONCE_LEN..], mut plain) ?? return .None
+    .Some(plain.to_str() ?? return .None)
+}
+
+/// Cookies signed with HMAC-SHA256: the client can read them, but not change them or move them
+/// to another name. A cookie that fails the check is left out, and [[SignedCookieJar.remove]]
+/// can still remove it.
+pub struct SignedCookieJar {
+    priv jar: CookieJar = CookieJar {},
+    priv key: CookieKey,
+    priv invalid: Vec<str> = [],
+}
+
+pub fn SignedCookieJar.new(key: CookieKey) -> SignedCookieJar { SignedCookieJar { key: key.clone() } }
+
+/// The cookies of the request that carry a good signature under `key`. Extractors cannot reach
+/// the app's state, so a handler that takes the [[Request]] makes the jar with this.
+pub fn SignedCookieJar.from_headers(headers: HeaderMap, key: CookieKey) -> SignedCookieJar {
+    let out = SignedCookieJar { key: key.clone() }
+    for c in move Cookie.read_all(headers) {
+        if verify_value(key, c.name, c.value) is .Some(_) {
+            if out.jar.get(c.name) is .None { out.jar.add_original(c) }
+        } else if !out.invalid.contains(c.name) {
+            out.invalid.push(c.name.clone())
+        }
+    }
+    out
+}
+
+/// The cookie named `name` with its value checked and unwrapped.
+pub fn SignedCookieJar.get(j: SignedCookieJar, name: str) -> Option<Cookie> {
+    let c = j.jar.get(name) ?? return .None
+    j.verify(c)
+}
+
+/// `c` with its value checked and unwrapped, or `.None` when its signature is wrong.
+pub fn SignedCookieJar.verify(j: SignedCookieJar, c: Cookie) -> Option<Cookie> {
+    let value = verify_value(j.key, c.name, c.value) ?? return .None
+    .Some(Cookie { value, ..c.clone() })
+}
+
+/// Adds `c` with its value signed.
+pub fn SignedCookieJar.add(mut j: SignedCookieJar, move c: Cookie) {
+    let value = sign_value(j.key, c.name, c.value)
+    j.jar.add(Cookie { value, ..c })
+}
+
+/// Removes the cookie named like `c`, a cookie with a bad signature too.
+pub fn SignedCookieJar.remove(mut j: SignedCookieJar, move c: Cookie) {
+    if j.invalid.contains(c.name) { j.jar.add_original(c.clone()) }
+    j.jar.remove(c)
+}
+
+/// The cookies with a good signature, unwrapped.
+pub fn SignedCookieJar.cookies(j: SignedCookieJar) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for c in j.jar.cookies() { if j.verify(c) is .Some(v) { out.push(v) } }
+    out
+}
+
+impl IntoResponseParts for SignedCookieJar { fn apply(move x: SignedCookieJar, mut r: Response) { x.jar.send(mut r) } }
+
+impl IntoResponse for SignedCookieJar {
+    fn into_response(move x: SignedCookieJar) -> Response { IntoResponse.into_response((x, ())) }
+}
+
+/// Cookies encrypted with AES-256-GCM: the client can neither read nor change them, nor move them
+/// to another name. A cookie that fails to open is left out, and [[PrivateCookieJar.remove]] can
+/// still remove it.
+pub struct PrivateCookieJar {
+    priv jar: CookieJar = CookieJar {},
+    priv key: CookieKey,
+    priv invalid: Vec<str> = [],
+}
+
+pub fn PrivateCookieJar.new(key: CookieKey) -> PrivateCookieJar { PrivateCookieJar { key: key.clone() } }
+
+/// The cookies of the request that open under `key` (see [[SignedCookieJar.from_headers]]).
+pub fn PrivateCookieJar.from_headers(headers: HeaderMap, key: CookieKey) -> PrivateCookieJar {
+    let out = PrivateCookieJar { key: key.clone() }
+    for c in move Cookie.read_all(headers) {
+        if open_value(key, c.name, c.value) is .Some(_) {
+            if out.jar.get(c.name) is .None { out.jar.add_original(c) }
+        } else if !out.invalid.contains(c.name) {
+            out.invalid.push(c.name.clone())
+        }
+    }
+    out
+}
+
+/// The cookie named `name`, decrypted.
+pub fn PrivateCookieJar.get(j: PrivateCookieJar, name: str) -> Option<Cookie> {
+    let c = j.jar.get(name) ?? return .None
+    j.decrypt(c)
+}
+
+/// `c` decrypted, or `.None` when it does not open under the jar's key and name.
+pub fn PrivateCookieJar.decrypt(j: PrivateCookieJar, c: Cookie) -> Option<Cookie> {
+    let value = open_value(j.key, c.name, c.value) ?? return .None
+    .Some(Cookie { value, ..c.clone() })
+}
+
+/// Adds `c` with its value encrypted under a fresh random nonce.
+pub fn PrivateCookieJar.add(mut j: PrivateCookieJar, move c: Cookie) needs { std.sys.Random } fails { CookieError } {
+    let value = seal_value(j.key, c.name, c.value)?
+    j.jar.add(Cookie { value, ..c })
+}
+
+/// Removes the cookie named like `c`, one that does not open too.
+pub fn PrivateCookieJar.remove(mut j: PrivateCookieJar, move c: Cookie) {
+    if j.invalid.contains(c.name) { j.jar.add_original(c.clone()) }
+    j.jar.remove(c)
+}
+
+/// The cookies that open, decrypted.
+pub fn PrivateCookieJar.cookies(j: PrivateCookieJar) -> Vec<Cookie> {
+    let out: Vec<Cookie> = []
+    for c in j.jar.cookies() { if j.decrypt(c) is .Some(v) { out.push(v) } }
+    out
+}
+
+impl IntoResponseParts for PrivateCookieJar { fn apply(move x: PrivateCookieJar, mut r: Response) { x.jar.send(mut r) } }
+
+impl IntoResponse for PrivateCookieJar {
+    fn into_response(move x: PrivateCookieJar) -> Response { IntoResponse.into_response((x, ())) }
+}

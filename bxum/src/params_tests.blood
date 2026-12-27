@@ -1,0 +1,112 @@
+namespace bxum
+
+priv fn params_list(pairs: [(str, str)]) -> ParamList {
+    ParamList { pairs: [PathParam { name: n.clone(), value: v.clone() } for (n, v) in pairs] }
+}
+
+priv fn params_one_value(text: str) -> ParamList { params_list([("value", text.clone())]) }
+
+/// The error of reading `p` as a `T`, or `"ok"`.
+priv fn params_error<T: Params>(p: ParamList) -> str {
+    match try Params.from_params<T>(p) {
+        .Ok(_) => "ok",
+        .Err(e) => "${e.name}|${e.message}|${e.kind}",
+    }
+}
+
+test "params: single values of each scalar type" {
+    assert Params.from_params<bool>(params_one_value("true"))? == true
+    assert Params.from_params<bool>(params_one_value("false"))? == false
+    assert Params.from_params<i8>(params_one_value("-123"))? == -123
+    assert Params.from_params<i16>(params_one_value("-123"))? == -123
+    assert Params.from_params<i32>(params_one_value("-123"))? == -123
+    assert Params.from_params<i64>(params_one_value("-123"))? == -123
+    assert Params.from_params<u8>(params_one_value("123"))? == 123
+    assert Params.from_params<u16>(params_one_value("123"))? == 123
+    assert Params.from_params<u32>(params_one_value("123"))? == 123
+    assert Params.from_params<u64>(params_one_value("123"))? == 123
+    assert Params.from_params<f32>(params_one_value("123"))? == 123.0
+    assert Params.from_params<f64>(params_one_value("123"))? == 123.0
+    assert Params.from_params<str>(params_one_value("abc"))? == "abc"
+    assert params_error<i32>(params_list([("a", "1"), ("b", "2")])) == "|invalid length 2, expected 1|Kind.Count { got: 2, expected: 1 }"
+}
+
+test "params: integers are range-checked and never wrap" {
+    assert FromParam.from_param<u8>("255")? == 255
+    assert FromParam.from_param<u8>("+7")? == 7
+    assert FromParam.from_param<i8>("-128")? == -128
+    assert FromParam.from_param<u64>("18446744073709551615")? == std.u64.MAX
+    assert FromParam.from_param<i64>("-9223372036854775808")? == std.i64.MIN
+    assert params_error<u8>(params_one_value("256")) == "value|number too large to fit in target type|Kind.Value { value: 256, expected: u8 }"
+    assert params_error<u64>(params_one_value("-1")) == "value|invalid digit found in string|Kind.Value { value: -1, expected: u64 }"
+    assert params_error<u64>(params_one_value("18446744073709551616")) == "value|number too large to fit in target type|Kind.Value { value: 18446744073709551616, expected: u64 }"
+    assert params_error<i8>(params_one_value("-129")) == "value|number too small to fit in target type|Kind.Value { value: -129, expected: i8 }"
+    assert params_error<i64>(params_one_value("-9223372036854775809")) == "value|number too small to fit in target type|Kind.Value { value: -9223372036854775809, expected: i64 }"
+    assert params_error<i16>(params_one_value("40000")) == "value|number too large to fit in target type|Kind.Value { value: 40000, expected: i16 }"
+    assert params_error<u32>(params_one_value("")) == "value|cannot parse integer from empty string|Kind.Value { value: , expected: u32 }"
+    assert params_error<u32>(params_one_value("1 ")) == "value|invalid digit found in string|Kind.Value { value: 1 , expected: u32 }"
+}
+
+test "params: bools, floats and uuids" {
+    assert params_error<bool>(params_one_value("1")) == "value|provided string was not `true` or `false`|Kind.Value { value: 1, expected: bool }"
+    assert FromParam.from_param<f64>("1.5e3")? == 1500.0
+    assert FromParam.from_param<f64>("-0.25")? == -0.25
+    assert FromParam.from_param<f32>("0.1")? == 0.1f32
+    assert params_error<f64>(params_one_value("abc")) == "value|invalid float literal|Kind.Value { value: abc, expected: f64 }"
+    assert params_error<f32>(params_one_value("")) == "value|cannot parse float from empty string|Kind.Value { value: , expected: f32 }"
+    assert FromParam.to_param<f64>(123.0) == "123"
+    assert FromParam.to_param<f64>(1.5) == "1.5"
+    assert FromParam.to_param<f32>(0.1f32) == "0.1"
+    assert FromParam.to_param<f32>(8.0f32) == "8"
+    let u = std.Uuid.parse("67e55044-10b1-426f-9247-bb680e5fe0c8")?
+    assert std.Uuid.from_param("67E55044-10B1-426F-9247-BB680E5FE0C8")? == u
+    assert std.Uuid.from_param("67e5504410b1426f9247bb680e5fe0c8")? == u
+    assert std.Uuid.from_param("{67e55044-10b1-426f-9247-bb680e5fe0c8}")? == u
+    assert std.Uuid.from_param("urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8")? == u
+    assert std.Uuid.to_param(u) == "67e55044-10b1-426f-9247-bb680e5fe0c8"
+    assert params_error<std.Uuid>(params_list([("id", "123123-123-123123")])) == "id|UUID parsing failed: invalid group count: expected 5, found 3|Kind.Value { value: 123123-123-123123, expected:  }"
+    let bad_char = try std.Uuid.from_param("67e5504g-10b1-426f-9247-bb680e5fe0c8")
+    assert bad_char is .Err(ParamError { message: "UUID parsing failed: invalid character: expected an optional prefix of `urn:uuid:` followed by [0-9a-fA-F-], found `g` at 8", .. })
+    let bad_group = try std.Uuid.from_param("67e5504-410b1-426f-9247-bb680e5fe0c8")
+    assert bad_group is .Err(ParamError { message: "UUID parsing failed: invalid group length in group 0: expected 8, found 7", .. })
+    let bad_length = try std.Uuid.from_param("67e55044")
+    assert bad_length is .Err(ParamError { message: "UUID parsing failed: invalid length: expected length 32 for simple format, found 8", .. })
+}
+
+test "params: tuples read by position and must match the count" {
+    let p = params_list([("a", "1"), ("b", "true"), ("c", "abc")])
+    let t = Params.from_params<(i32, bool, str)>(p)?
+    assert t.0 == 1 && t.1 && t.2 == "abc"
+    let four = Params.from_params<(u8, u8, u8, u8)>(params_list([("a", "1"), ("b", "2"), ("c", "3"), ("d", "4")]))?
+    assert four.3 == 4
+    let pair = Params.from_params<(str, u64)>(params_list([("a", "x"), ("b", "2")]))?
+    assert pair.0 == "x" && pair.1 == 2
+    assert params_error<(str, bool, u32)>(params_list([("a", "abc"), ("b", "true"), ("c", "1"), ("d", "false")])) == "|invalid length 4, expected 3|Kind.Count { got: 4, expected: 3 }"
+    assert params_error<(u32, u32)>(params_list([("a", "1")])) == "|invalid length 1, expected 2|Kind.Count { got: 1, expected: 2 }"
+    assert params_error<(bool, u32)>(params_list([("a", "false"), ("b", "true")])) == "b|invalid digit found in string|Kind.ValueAt { index: 1, value: true, expected: u32 }"
+    assert params_error<u32>(params_list([("a", "false")])) == "a|invalid digit found in string|Kind.Value { value: false, expected: u32 }"
+}
+
+test "params: pairs, maps and the list itself keep every pair" {
+    let p = params_list([("a", "foo"), ("b", "bar"), ("a", "baz")])
+    let pairs = Params.from_params<Vec<(str, str)>>(p)?
+    assert pairs == [("a", "foo"), ("b", "bar"), ("a", "baz")]
+    let m = Params.from_params<Map<str, str>>(p)?
+    assert m.len() == 2 && m.get_view("a") == .Some("baz") && m.get_view("b") == .Some("bar")
+    assert Params.from_params<ParamList>(p)? == p
+    let out = ParamList {}
+    Params.to_params<Map<str, str>>(m, mut out)
+    assert out == params_list([("a", "baz"), ("b", "bar")])
+    let back = ParamList {}
+    Params.to_params<Vec<(str, str)>>(pairs, mut back)
+    assert back == p
+}
+
+test "params: scalars and tuples write nameless pairs in order" {
+    let out = ParamList {}
+    Params.to_params<(u8, str, bool)>((7, "x", true), mut out)
+    assert out == params_list([("", "7"), ("", "x"), ("", "true")])
+    let one = ParamList {}
+    Params.to_params<i64>(-3, mut one)
+    assert one == params_list([("", "-3")])
+}

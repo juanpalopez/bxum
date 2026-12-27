@@ -1,0 +1,167 @@
+/// Small middleware of tower-http: response headers, sensitive headers, authorization and rate
+/// limiting.
+namespace bxum
+
+/// What [[Router.set_response_header]] does when the response already has the field.
+@derive(Copy, Eq, Show)
+pub enum SetHeaderMode {
+    /// Replaces it.
+    Override,
+    /// Adds another.
+    Append,
+    /// Keeps it.
+    IfNotPresent,
+}
+
+@derive(Eq, Show)
+pub struct SetHeader { pub name: str, pub value: str, pub mode: SetHeaderMode = .Override }
+
+/// Sets a header field on every response of `routes`.
+pub fn Router.set_response_header(mut r: Router, header: SetHeader, routes: (mut Router) -> ()) {
+    r.layer_with(header, set_header_layer, routes)
+}
+
+priv fn set_header_layer(h: SetHeader, mut req: Request, next: (mut Request) -> Response) -> Response {
+    let res = next(mut req)
+    match h.mode {
+        .Override => res.headers.insert(h.name, h.value),
+        .Append => res.headers.append(h.name, h.value),
+        .IfNotPresent => if !res.headers.contains(std.text.ascii_lower_str(h.name)) { res.headers.append(h.name, h.value) },
+    }
+    res
+}
+
+/// Header names, in lower case, that logging leaves out. [[Router.sensitive_headers]] puts it in
+/// the request's extensions.
+@derive(bind.Pack, Eq, Show)
+pub struct SensitiveHeaders { pub names: Vec<str> = [] }
+
+impl ExtensionKey for SensitiveHeaders { fn extension_key() -> str { "bxum.SensitiveHeaders" } }
+
+/// Marks `names` as sensitive in requests to `routes`, for request and response headers alike:
+/// [[Router.trace_http]] does not log them. Put it outside the trace layer.
+pub fn Router.sensitive_headers(mut r: Router, names: Vec<str>, routes: (mut Router) -> ()) {
+    r.layer_with(SensitiveHeaders { names: [std.text.ascii_lower_str(n) for n in names] }, sensitive_layer, routes)
+}
+
+priv fn sensitive_layer(s: SensitiveHeaders, mut req: Request, next: (mut Request) -> Response) -> Response {
+    let all = req.extensions.get<SensitiveHeaders>() ?? SensitiveHeaders {}
+    for n in s.names { if !all.names.contains(n) { all.names.push(n.clone()) } }
+    req.extensions.insert(all)
+    next(mut req)
+}
+
+/// Lets through only requests whose `authorization` is `Bearer <token>`; others get an empty
+/// 401. The comparison takes the same time wherever the values differ.
+pub fn Router.validate_bearer(mut r: Router, token: str, routes: (mut Router) -> ()) {
+    r.layer_with("Bearer $token", authorization_layer, routes)
+}
+
+/// A user name and password for [[Router.basic_auth]].
+pub struct BasicAuth { pub username: str, pub password: str }
+
+/// Lets through only requests with these HTTP Basic credentials; others get a 401 with
+/// `www-authenticate: Basic`. The comparison takes the same time wherever the values differ.
+pub fn Router.basic_auth(mut r: Router, credentials: BasicAuth, routes: (mut Router) -> ()) {
+    let pair = "${credentials.username}:${credentials.password}"
+    r.layer_with("Basic ${std.enc.base64_str(pair, .Standard)}", authorization_layer, routes)
+}
+
+priv fn authorization_layer(expected: str, mut req: Request, next: (mut Request) -> Response) -> Response {
+    let ok = match req.headers.get("authorization") { .Some(got) => same_secret(got, expected), .None => false }
+    if ok { return next(mut req) }
+    let res = Response.new(.Unauthorized)
+    if expected.starts_with("Basic ") { res.headers.append("www-authenticate", "Basic") }
+    res
+}
+
+/// Compares SHA-256 digests in constant time, so neither the contents nor the length of
+/// `expected` shows in the time taken.
+priv fn same_secret(got: str, expected: str) -> bool {
+    std.crypto.ct_eq_fixed(std.crypto.sha256(got), std.crypto.sha256(expected))
+}
+
+/// How [[RateLimiter]] limits: each peer address may send `burst` requests at once, and gets one
+/// more every `refill_ms` milliseconds.
+@derive(Copy, Eq, Show)
+pub struct RateLimit {
+    pub burst: u64 = 10,
+    pub refill_ms: u64 = 1000,
+    /// The most addresses tracked. Past it, addresses whose bucket is full again are dropped; if
+    /// none is, new addresses are refused.
+    pub max_peers: u64 = 10_000,
+}
+
+/// Credit of one address, in milliseconds of refill.
+@derive(Copy)
+priv struct RateBucket { credit_ms: u64, at_ns: u64 }
+
+/// Token buckets by peer address. The app owns it and lends it to [[Router.rate_limit]]; the
+/// buckets are shared by every worker.
+pub linear struct RateLimiter {
+    priv limit: RateLimit,
+    priv buckets: std.sync.Mutex<std.SecureMap<str, RateBucket>>,
+}
+
+pub fn RateLimiter.new(limit: RateLimit) -> RateLimiter needs { std.sys.Random } fails { std.sys.IoError } {
+    RateLimiter { limit, buckets: std.sync.Mutex.new(std.SecureMap.new<str, RateBucket>()?) }
+}
+
+pub fn RateLimiter.close(move l: RateLimiter) {
+    let RateLimiter { buckets, .. } = move l
+    let _ = std.sync.Mutex.into_inner(move buckets)
+}
+
+/// Takes one request's worth of credit from the bucket of `peer`. `.None` lets the request
+/// through; `.Some(seconds)` is how long until it would be.
+pub fn RateLimiter.take(l: RateLimiter, peer: Option<std.sys.SocketAddr>, now_ns: u64) -> Option<u64> {
+    let key = match peer {
+        .Some(.V4 { ip, .. }) => std.sys.SocketAddr.V4 { ip, port: 0 }.text(),
+        .Some(.V6 { ip, .. }) => std.sys.SocketAddr.V6 { ip, port: 0 }.text(),
+        .None => "unknown",
+    }
+    let cost = std.num.max(l.limit.refill_ms, 1)
+    let full = std.u64.saturating_mul(std.num.max(l.limit.burst, 1), cost)
+    l.buckets.with({ mut m =>
+        let at = match m.index_of_str_opt(key) {
+            .Some(i) => i,
+            .None => {
+                if m.len() >= l.limit.max_peers {
+                    m.retain({ _k, b => refilled(b, now_ns, full) < full })
+                }
+                if m.len() >= l.limit.max_peers { return .Some((cost + 999) / 1000) }
+                m.ensure_str(key, RateBucket { credit_ms: full, at_ns: now_ns })
+            },
+        }
+        let buckets = m.values_view_mut()
+        let credit = refilled(buckets[at], now_ns, full)
+        buckets[at].at_ns = std.num.max(now_ns, buckets[at].at_ns)
+        if credit < cost {
+            buckets[at].credit_ms = credit
+            return .Some(std.num.max((cost - credit + 999) / 1000, 1))
+        }
+        buckets[at].credit_ms = credit - cost
+        .None
+    })
+}
+
+priv fn refilled(b: RateBucket, now_ns: u64, full: u64) -> u64 {
+    let elapsed_ms = std.u64.saturating_sub(now_ns, b.at_ns) / 1_000_000
+    std.num.min(std.u64.saturating_add(b.credit_ms, elapsed_ms), full)
+}
+
+/// A view of the app's limiter, as the rate limit layer's options.
+@derive(Copy)
+priv struct RateLimitRef { limiter: view RateLimiter }
+
+/// Answers 429 with `retry-after` to a peer address that has used up its credit in `limiter`.
+pub fn Router.rate_limit(mut r: Router, limiter: RateLimiter, routes: (mut Router) -> ()) needs { std.sys.Clock } {
+    r.layer_with(RateLimitRef { limiter }, rate_limit_layer, routes)
+}
+
+priv fn rate_limit_layer(l: RateLimitRef, mut req: Request, next: (mut Request) -> Response) -> Response needs { std.sys.Clock } {
+    match l.limiter.take(req.peer, std.sys.Clock.now()) {
+        .None => next(mut req),
+        .Some(seconds) => Response.new(.TooManyRequests).with_header("retry-after", "$seconds"),
+    }
+}

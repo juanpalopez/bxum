@@ -1,0 +1,97 @@
+/// A JSON API over a list in memory.
+///
+///     curl -X POST localhost:3000/todos -H 'content-type: application/json' -d '{"text":"water the plants"}'
+///     curl 'localhost:3000/todos?limit=10'
+///     curl -X PATCH localhost:3000/todos/1 -H 'content-type: application/json' -d '{"done":true}'
+///     curl -X DELETE localhost:3000/todos/1
+namespace todos
+
+@derive(std.Json, Eq, Show)
+pub struct Todo { id: u64, text: str, done: bool }
+
+@derive(std.Json)
+struct NewTodo { text: str }
+
+@derive(std.Json)
+struct Change { text: Option<str> = .None, done: Option<bool> = .None }
+
+@derive(bxum.Params)
+struct Page { offset: u64 = 0, limit: u64 = 50 }
+
+pub struct Store { items: Map<u64, Todo> = Map.new<u64, Todo>(), last_id: u64 = 0 }
+
+/// What can go wrong, and how it is answered.
+@derive(Eq, Show)
+enum TodoError { NotFound { id: u64 }, EmptyText }
+
+impl bxum.IntoResponse for TodoError {
+    fn into_response(move x: TodoError) -> bxum.Response {
+        match x {
+            .NotFound { id } => bxum.IntoResponse.into_response((bxum.StatusCode.NotFound, "no todo $id")),
+            .EmptyText => bxum.IntoResponse.into_response((bxum.StatusCode.UnprocessableEntity, "a todo needs a text")),
+        }
+    }
+}
+
+fn list(page: Page, store: std.sync.Mutex<Store>) -> bxum.Json<Vec<Todo>> {
+    let all = store.with { mut s => s.items.values() }
+    all.sort_by(|a: Todo, b: Todo| -> std.Ordering { a.id.cmp(b.id) })
+    let from = std.num.min(page.offset, all.len())
+    let end = std.num.min(from.saturating_add(page.limit), all.len())
+    bxum.Json { value: all.view_of()[from..end].to_vec() }
+}
+
+fn add(new: NewTodo, store: std.sync.Mutex<Store>) -> (bxum.StatusCode, bxum.Json<Todo>) fails { TodoError } {
+    if std.text.trim_view(new.text).is_empty() { fail .EmptyText }
+    let text = new.text.clone()
+    let todo = store.with { mut s =>
+        s.last_id += 1
+        let todo = Todo { id: s.last_id, text, done: false }
+        s.items.insert(todo.id, todo.clone())
+        todo
+    }
+    (bxum.StatusCode.Created, bxum.Json { value: todo })
+}
+
+fn find(id: u64, store: std.sync.Mutex<Store>) -> bxum.Json<Todo> fails { TodoError } {
+    let found = store.with { mut s => try s.items.get(id) }
+    bxum.Json { value: found.ok() ?? fail TodoError.NotFound { id } }
+}
+
+fn change(id: u64, change: Change, store: std.sync.Mutex<Store>) -> bxum.Json<Todo> fails { TodoError } {
+    let changed = store.with { mut s =>
+        if (try s.items.get(id)) is .Ok(old) {
+            let todo = Todo { id, text: change.text.clone() ?? old.text.clone(), done: change.done ?? old.done }
+            s.items.insert(id, todo.clone())
+            Option.Some(todo)
+        } else {
+            Option.None
+        }
+    }
+    bxum.Json { value: changed ?? fail TodoError.NotFound { id } }
+}
+
+fn remove(id: u64, store: std.sync.Mutex<Store>) -> bxum.StatusCode fails { TodoError } {
+    let was_there = store.with { mut s => s.items.remove(id) is .Some }
+    if !was_there { fail .NotFound { id } }
+    .NoContent
+}
+
+pub fn app(mut r: bxum.Router, store: std.sync.Mutex<Store>) {
+    r.nest("/todos") { mut r =>
+        r.get("/", { (page: bxum.Query<Page>) -> bxum.Json<Vec<Todo>> => list(page.value, store) })
+        r.post("/", { (body: bxum.Json<NewTodo>) -> Result<(bxum.StatusCode, bxum.Json<Todo>), TodoError> => try add(body.value, store) })
+        r.get("/{id}", { (id: bxum.Path<u64>) -> Result<bxum.Json<Todo>, TodoError> => try find(id.value, store) })
+        r.patch2("/{id}", { (id: bxum.Path<u64>, body: bxum.Json<Change>) -> Result<bxum.Json<Todo>, TodoError> => try change(id.value, body.value, store) })
+        r.delete("/{id}", { (id: bxum.Path<u64>) -> Result<bxum.StatusCode, TodoError> => try remove(id.value, store) })
+    }
+}
+
+pub fn main() needs { bxum.Peers } fails { bxum.ServeError } {
+    let store = std.sync.Mutex.new(Store {})
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let done = try bxum.serve(3000, { mut r => app(mut r, store) })
+        let _ = std.sync.Mutex.into_inner(move store)
+        done?
+    }
+}

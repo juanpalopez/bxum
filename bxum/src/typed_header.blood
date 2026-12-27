@@ -1,0 +1,514 @@
+/// Header fields read into, and written from, types of their own.
+namespace bxum
+
+/// A header field with a type: its name, and how to read and write its value.
+pub trait HeaderValue {
+    /// The field's name, in lower case.
+    fn header_name() -> str
+    /// Reads the field from every value it has, in order. There is at least one.
+    fn decode(values: Vec<str>) -> Self from {} fails { std.Malformed }
+    /// The value to send.
+    fn encode(x: Self) -> str
+}
+
+/// A header field as a typed value. As an extractor, a missing field and one that does not parse
+/// are both a `400`; as a response part or a response it sets the field.
+///
+///     r.get("/", { (agent: bxum.TypedHeader<bxum.UserAgent>) -> str => agent.value.text.clone() })
+pub struct TypedHeader<T: HeaderValue> { pub value: T }
+
+impl<T: HeaderValue> FromRequest for TypedHeader<T> {
+    fn from_request(mut req: Request) -> TypedHeader<T> fails { Rejection } {
+        let name = HeaderValue.header_name<T>()
+        let values = req.headers.get_all(name)
+        if values.is_empty() { fail Rejection.new(.MissingHeader, "Header of type `${name}` was missing") }
+        match try HeaderValue.decode<T>(values) {
+            .Ok(value) => TypedHeader { value },
+            .Err(_) => fail Rejection.new(.InvalidHeader, "Failed to parse header `${name}`"),
+        }
+    }
+}
+
+impl<T: HeaderValue> IntoResponseParts for TypedHeader<T> {
+    fn apply(move x: TypedHeader<T>, mut r: Response) {
+        r.headers.insert(HeaderValue.header_name<T>(), HeaderValue.encode<T>(x.value))
+    }
+}
+
+impl<T: HeaderValue> IntoResponse for TypedHeader<T> {
+    fn into_response(move x: TypedHeader<T>) -> Response {
+        Response {}.with_header(HeaderValue.header_name<T>(), HeaderValue.encode<T>(x.value))
+    }
+}
+
+/// The only value of a field that must not repeat.
+priv fn just_one(values: Vec<str>) -> view str from { values } fails { std.Malformed } {
+    if values.len() != 1 { fail std.Malformed { at: 0 } }
+    values[0]
+}
+
+/// Where one element of a list field is: `values[value][start..end]`.
+@derive(Copy)
+priv struct ListItem { value: u64, start: u64, end: u64 }
+
+/// The elements of a comma-separated list field over all its values (RFC 9110 section 5.6.1),
+/// trimmed, without empty ones. A comma inside a quoted string does not split.
+priv fn list_items(values: Vec<str>) -> Vec<ListItem> {
+    let items: Vec<ListItem> = []
+    for n in 0..values.len() {
+        let v: [u8] = values[n]
+        let start: u64 = 0
+        let quoted = false
+        for i in 0..=v.len() {
+            if i < v.len() && v[i] == '"' { quoted = !quoted }
+            if i == v.len() || (v[i] == ',' && !quoted) {
+                let a = start
+                let b = i
+                while a < b && (v[a] == ' ' || v[a] == '\t') { a += 1 }
+                while b > a && (v[b - 1] == ' ' || v[b - 1] == '\t') { b -= 1 }
+                if a < b { items.push(ListItem { value: n, start: a, end: b }) }
+                start = i + 1
+            }
+        }
+    }
+    items
+}
+
+priv fn list_item(values: Vec<str>, it: ListItem) -> view str from { values } { values[it.value][it.start..it.end] }
+
+/// Whether `text` starts with `scheme` in any case, then a space.
+priv fn has_auth_scheme(text: str, scheme: str) -> bool {
+    text.len() > scheme.len() + 1 && std.bytes.eq_ignore_ascii_case(text, 0, scheme.len(), scheme) && text.byte(scheme.len()) == ' '
+}
+
+// Authorization
+
+/// The credentials of an `Authorization` field, after its scheme.
+pub trait Credentials {
+    /// The scheme as it is sent, such as `Bearer`; it is read in any case.
+    fn scheme() -> str
+    /// Reads the text after the scheme and its space.
+    fn decode(text: str) -> Self from {} fails { std.Malformed }
+    /// The text after the scheme and its space.
+    fn encode(x: Self) -> str
+}
+
+/// `Authorization: <scheme> <credentials>`.
+pub struct Authorization<C: Credentials> { pub credentials: C }
+
+impl<C: Credentials> HeaderValue for Authorization<C> {
+    fn header_name() -> str { "authorization" }
+    fn decode(values: Vec<str>) -> Authorization<C> fails { std.Malformed } {
+        let value = just_one(values)?
+        let scheme = Credentials.scheme<C>()
+        if !has_auth_scheme(value, scheme) { fail std.Malformed { at: 0 } }
+        Authorization { credentials: Credentials.decode<C>(std.text.trim_view(value[scheme.len() + 1..value.len()]).to_owned())? }
+    }
+    fn encode(x: Authorization<C>) -> str { "${Credentials.scheme<C>()} ${Credentials.encode<C>(x.credentials)}" }
+}
+
+/// `Bearer <token>` (RFC 6750).
+pub struct Bearer { pub token: str }
+
+impl Credentials for Bearer {
+    fn scheme() -> str { "Bearer" }
+    fn decode(text: str) -> Bearer fails { std.Malformed } {
+        if text.is_empty() { fail std.Malformed { at: 0 } }
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b <= ' ' || b >= 127 { fail std.Malformed { at: i } }
+        }
+        Bearer { token: text.clone() }
+    }
+    fn encode(x: Bearer) -> str { x.token.clone() }
+}
+
+/// `Basic <base64 of user:password>` (RFC 7617). The user name has no `:`; the password may.
+pub struct Basic { pub username: str, pub password: str }
+
+impl Credentials for Basic {
+    fn scheme() -> str { "Basic" }
+    fn decode(text: str) -> Basic fails { std.Malformed } {
+        let bytes = std.enc.base64_decode_vec(text, .Standard)?
+        let pair = bytes.into_str()?
+        let colon = std.bytes.find_byte(pair, 0, pair.len(), ':')
+        if colon == pair.len() { fail std.Malformed { at: 0 } }
+        Basic { username: pair[0..colon].clone(), password: pair[colon + 1..pair.len()].clone() }
+    }
+    fn encode(x: Basic) -> str { std.enc.base64_str("${x.username}:${x.password}", .Standard) }
+}
+
+// Content-Type, Content-Length, User-Agent
+
+/// `Content-Type`: a media type with its parameters, as sent.
+pub struct ContentType { pub mime: str }
+
+pub fn ContentType.json() -> ContentType { ContentType { mime: "application/json" } }
+
+pub fn ContentType.text() -> ContentType { ContentType { mime: "text/plain; charset=utf-8" } }
+
+pub fn ContentType.html() -> ContentType { ContentType { mime: "text/html; charset=utf-8" } }
+
+pub fn ContentType.form_url_encoded() -> ContentType { ContentType { mime: "application/x-www-form-urlencoded" } }
+
+pub fn ContentType.octet_stream() -> ContentType { ContentType { mime: "application/octet-stream" } }
+
+impl HeaderValue for ContentType {
+    fn header_name() -> str { "content-type" }
+    fn decode(values: Vec<str>) -> ContentType fails { std.Malformed } {
+        let value = just_one(values)?
+        if find_media_type(value) is .None { fail std.Malformed { at: 0 } }
+        ContentType { mime: value.to_owned() }
+    }
+    fn encode(x: ContentType) -> str { x.mime.clone() }
+}
+
+/// `Content-Length`. The same length given more than once is one length (RFC 9110 section 8.6).
+@derive(Copy)
+pub struct ContentLength { pub len: u64 }
+
+impl HeaderValue for ContentLength {
+    fn header_name() -> str { "content-length" }
+    fn decode(values: Vec<str>) -> ContentLength fails { std.Malformed } {
+        let len: Option<u64> = .None
+        for it in list_items(values) {
+            let item = list_item(values, it)
+            if item.byte(0) < '0' || item.byte(0) > '9' { fail std.Malformed { at: 0 } }
+            let n = std.num.parse_u64(item) ?? fail std.Malformed { at: 0 }
+            if len is .Some(m) && m != n { fail std.Malformed { at: 0 } }
+            len = .Some(n)
+        }
+        let .Some(n) = len else { fail std.Malformed { at: 0 } }
+        ContentLength { len: n }
+    }
+    fn encode(x: ContentLength) -> str { "${x.len}" }
+}
+
+/// `User-Agent`.
+pub struct UserAgent { pub text: str }
+
+impl HeaderValue for UserAgent {
+    fn header_name() -> str { "user-agent" }
+    fn decode(values: Vec<str>) -> UserAgent fails { std.Malformed } { UserAgent { text: just_one(values)?.to_owned() } }
+    fn encode(x: UserAgent) -> str { x.text.clone() }
+}
+
+// Accept
+
+/// One media range of an `Accept` field: `media` is the range with its parameters but without
+/// its weight, `quality` is the weight in thousandths (`q=0.5` is 500).
+@derive(Eq, Show)
+pub struct AcceptItem { pub media: str, pub quality: u16 = 1000 }
+
+/// `Accept`, most wanted first: by weight, then in the client's order.
+pub struct Accept { pub items: Vec<AcceptItem> }
+
+impl HeaderValue for Accept {
+    fn header_name() -> str { "accept" }
+    fn decode(values: Vec<str>) -> Accept fails { std.Malformed } {
+        let items: Vec<AcceptItem> = []
+        for it in list_items(values) {
+            let item = list_item(values, it)
+            if find_media_type(item) is .None { fail std.Malformed { at: 0 } }
+            let media_end = item.len()
+            let quality: u16 = 1000
+            let at = std.bytes.find_byte(item, 0, item.len(), ';')
+            while at < item.len() {
+                let end = std.bytes.find_byte(item, at + 1, item.len(), ';')
+                let param = std.text.trim_view(item[at + 1..end])
+                if param.len() >= 2 && std.bytes.eq_ignore_ascii_case(param, 0, 2, "q=") {
+                    quality = parse_quality(param[2..])?
+                    media_end = at
+                    break
+                }
+                at = end
+            }
+            items.push(AcceptItem { media: std.text.trim_view(item[0..media_end]).to_owned(), quality })
+        }
+        sort_by_quality(mut items)
+        Accept { items }
+    }
+    fn encode(x: Accept) -> str {
+        let out = ""
+        for item in x.items {
+            if !out.is_empty() { out.push(", ") }
+            out.push(item.media)
+            if item.quality < 1000 {
+                out.push(";q=0.")
+                let q = item.quality.to_u64()
+                out.push("${q / 100}")
+                if q % 100 != 0 { out.push("${q / 10 % 10}") }
+                if q % 10 != 0 { out.push("${q % 10}") }
+            }
+        }
+        out
+    }
+}
+
+/// Higher weights first, equal weights in the order they came.
+priv fn sort_by_quality(mut items: Vec<AcceptItem>) {
+    items.sort_by(|a: AcceptItem, b: AcceptItem| -> std.Ordering { b.quality.cmp(a.quality) })
+}
+/// A `qvalue` (RFC 9110 section 12.4.2): `0` to `1` with up to three decimals, in thousandths.
+priv fn parse_quality(text: str) -> u16 fails { std.Malformed } {
+    if text.is_empty() || text.len() > 5 { fail std.Malformed { at: 0 } }
+    let whole = text.byte(0)
+    if whole != '0' && whole != '1' { fail std.Malformed { at: 0 } }
+    if text.len() == 1 { return if whole == '1' { 1000 } else { 0 } }
+    if text.byte(1) != '.' { fail std.Malformed { at: 1 } }
+    let n: u16 = 0
+    let scale: u16 = 100
+    for i in 2..text.len() {
+        let b = text.byte(i)
+        if b < '0' || b > '9' { fail std.Malformed { at: i } }
+        n += (b - '0').to_u16() * scale
+        scale /= 10
+    }
+    if whole == '1' {
+        if n != 0 { fail std.Malformed { at: 0 } }
+        return 1000
+    }
+    n
+}
+
+// ETag, If-None-Match
+
+/// An entity tag: `"xyz"`, or `W/"xyz"` when weak. `tag` is without the quotes.
+@derive(Eq, Show)
+pub struct ETag { pub tag: str, pub weak: bool = false }
+
+/// Reads `"xyz"` or `W/"xyz"`.
+pub fn ETag.parse(text: str) -> ETag fails { std.Malformed } {
+    let weak = text.starts_with("W/")
+    let start: u64 = if weak { 2 } else { 0 }
+    if text.len() < start + 2 || text.byte(start) != '"' || text.byte(text.len() - 1) != '"' { fail std.Malformed { at: 0 } }
+    for i in start + 1..text.len() - 1 {
+        let b = text.byte(i)
+        // etagc: `!`, `#` to `~`, and bytes above ASCII.
+        if b < '!' || b == '"' || b == 127 { fail std.Malformed { at: i } }
+    }
+    ETag { tag: text[start + 1..text.len() - 1].clone(), weak }
+}
+
+pub fn ETag.text(e: ETag) -> str { if e.weak { "W/\"${e.tag}\"" } else { "\"${e.tag}\"" } }
+
+/// Strong comparison: both strong, same tag.
+pub fn ETag.strong_eq(a: ETag, b: ETag) -> bool { !a.weak && !b.weak && a.tag == b.tag }
+
+/// Weak comparison: same tag, weak or not.
+pub fn ETag.weak_eq(a: ETag, b: ETag) -> bool { a.tag == b.tag }
+
+impl HeaderValue for ETag {
+    fn header_name() -> str { "etag" }
+    fn decode(values: Vec<str>) -> ETag fails { std.Malformed } { ETag.parse(just_one(values)?)? }
+    fn encode(x: ETag) -> str { x.text() }
+}
+
+/// `If-None-Match`: `*`, or a list of entity tags.
+pub enum IfNoneMatch { Any, Tags { tags: Vec<ETag> } }
+
+/// Whether a request with this field should go on for a resource with `etag`: no tag of the
+/// list matches it weakly (RFC 9110 section 13.1.2). `*` never passes.
+pub fn IfNoneMatch.precondition_passes(m: IfNoneMatch, etag: ETag) -> bool {
+    match m {
+        .Any => false,
+        .Tags { tags } => !tags.any({ t => t.weak_eq(etag) }),
+    }
+}
+
+impl HeaderValue for IfNoneMatch {
+    fn header_name() -> str { "if-none-match" }
+    fn decode(values: Vec<str>) -> IfNoneMatch fails { std.Malformed } {
+        let items = list_items(values)
+        if items.len() == 1 && list_item(values, items[0]) == "*" { return .Any }
+        let tags: Vec<ETag> = []
+        for it in items { tags.push(ETag.parse(list_item(values, it))?) }
+        if tags.is_empty() { fail std.Malformed { at: 0 } }
+        .Tags { tags }
+    }
+    fn encode(x: IfNoneMatch) -> str {
+        match x {
+            .Any => "*",
+            .Tags { tags } => std.text.join([t.text() for t in tags], ", "),
+        }
+    }
+}
+
+// If-Modified-Since, Last-Modified
+
+/// `If-Modified-Since`.
+@derive(Copy)
+pub struct IfModifiedSince { pub time: std.time.Timestamp }
+
+/// Whether a resource last changed at `last_modified` changed after this time, to the second.
+pub fn IfModifiedSince.is_modified(m: IfModifiedSince, last_modified: std.time.Timestamp) -> bool {
+    last_modified.ns / 1_000_000_000 > m.time.ns / 1_000_000_000
+}
+
+impl HeaderValue for IfModifiedSince {
+    fn header_name() -> str { "if-modified-since" }
+    fn decode(values: Vec<str>) -> IfModifiedSince fails { std.Malformed } { IfModifiedSince { time: parse_http_date(just_one(values)?)? } }
+    fn encode(x: IfModifiedSince) -> str { format_http_date(x.time) }
+}
+
+/// `Last-Modified`.
+@derive(Copy)
+pub struct LastModified { pub time: std.time.Timestamp }
+
+impl HeaderValue for LastModified {
+    fn header_name() -> str { "last-modified" }
+    fn decode(values: Vec<str>) -> LastModified fails { std.Malformed } { LastModified { time: parse_http_date(just_one(values)?)? } }
+    fn encode(x: LastModified) -> str { format_http_date(x.time) }
+}
+
+// Range
+
+/// One range of a `Range: bytes=..` field.
+@derive(Copy, Eq, Show)
+pub enum ByteRange {
+    /// `first-last`, both included.
+    Span { first: u64, last: u64 },
+    /// `first-`: from `first` to the end.
+    From { first: u64 },
+    /// `-len`: the last `len` bytes.
+    Suffix { len: u64 },
+}
+
+/// The bytes `start..end` of a representation of `len` bytes that the range selects, or `.None`
+/// when it selects none (RFC 9110 section 14.1.2).
+pub fn ByteRange.resolve(r: ByteRange, len: u64) -> Option<(u64, u64)> {
+    match r {
+        .Span { first, last } => if first < len { .Some((first, std.num.min(last, len - 1) + 1)) } else { .None },
+        .From { first } => if first < len { .Some((first, len)) } else { .None },
+        .Suffix { len: n } => if n > 0 && len > 0 { .Some((len - std.num.min(n, len), len)) } else { .None },
+    }
+}
+
+/// `Range` in byte units, the only unit HTTP defines.
+pub struct Range { pub ranges: Vec<ByteRange> }
+
+impl HeaderValue for Range {
+    fn header_name() -> str { "range" }
+    fn decode(values: Vec<str>) -> Range fails { std.Malformed } {
+        let value = just_one(values)?
+        if value.len() < 6 || !std.bytes.eq_ignore_ascii_case(value, 0, 6, "bytes=") { fail std.Malformed { at: 0 } }
+        let ranges: Vec<ByteRange> = []
+        let spec: Vec<str> = [value[6..value.len()].clone()]
+        for it in list_items(spec) {
+            let item = list_item(spec, it)
+            let dash = std.bytes.find_byte(item, 0, item.len(), '-')
+            if dash == item.len() { fail std.Malformed { at: 0 } }
+            let last = item[dash + 1..]
+            if dash == 0 {
+                ranges.push(.Suffix { len: range_number(last)? })
+                continue
+            }
+            let first = range_number(item[0..dash])?
+            if last.is_empty() {
+                ranges.push(.From { first })
+            } else {
+                let last = range_number(last)?
+                if last < first { fail std.Malformed { at: 0 } }
+                ranges.push(.Span { first, last })
+            }
+        }
+        if ranges.is_empty() { fail std.Malformed { at: 0 } }
+        Range { ranges }
+    }
+    fn encode(x: Range) -> str {
+        let out = "bytes="
+        for i in 0..x.ranges.len() {
+            if i > 0 { out.push(", ") }
+            match x.ranges[i] {
+                .Span { first, last } => out.push("${first}-${last}"),
+                .From { first } => out.push("${first}-"),
+                .Suffix { len } => out.push("-${len}"),
+            }
+        }
+        out
+    }
+}
+
+priv fn range_number(text: str) -> u64 fails { std.Malformed } {
+    if text.is_empty() { fail std.Malformed { at: 0 } }
+    for i in 0..text.len() {
+        if text.byte(i) < '0' || text.byte(i) > '9' { fail std.Malformed { at: i } }
+    }
+    std.num.parse_u64(text) ?? fail std.Malformed { at: 0 }
+}
+
+// Origin, Referer
+
+/// `Origin`: where a request came from, or `null` for an opaque origin (RFC 6454).
+@derive(Eq, Show)
+pub enum Origin {
+    Null,
+    Tuple { scheme: str, host: str, port: Option<u16> = .None },
+}
+
+impl HeaderValue for Origin {
+    fn header_name() -> str { "origin" }
+    fn decode(values: Vec<str>) -> Origin fails { std.Malformed } {
+        let value = just_one(values)?
+        if value == "null" { return .Null }
+        let sep = value.find("://") ?? fail std.Malformed { at: 0 }
+        let scheme = value[0..sep]
+        if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) { fail std.Malformed { at: 0 } }
+        for i in 0..scheme.len() {
+            let b = scheme.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { fail std.Malformed { at: i } }
+        }
+        let rest = value[sep + 3..]
+        // The host ends at the port's colon, which an IPv6 literal's brackets hide.
+        let host_end = if rest.starts_with("[") {
+            std.bytes.find_byte(rest, 0, rest.len(), ']') + 1
+        } else {
+            std.bytes.find_byte(rest, 0, rest.len(), ':')
+        }
+        if host_end > rest.len() || host_end == 0 { fail std.Malformed { at: sep + 3 } }
+        let host = rest[0..host_end]
+        for i in 0..host.len() {
+            let b = host.byte(i)
+            let ok = std.text.is_ascii_alnum(b) || match b {
+                '-' | '.' | '_' | '~' | '!' | '$' | '&' | '\'' | '(' | ')' | '*' | '+' | ',' | ';' | '=' | '%' | '[' | ']' | ':' => true,
+                _ => false,
+            }
+            if !ok { fail std.Malformed { at: sep + 3 + i } }
+        }
+        let port: Option<u16> = .None
+        if host_end < rest.len() {
+            if rest.byte(host_end) != ':' { fail std.Malformed { at: sep + 3 + host_end } }
+            let digits = rest[host_end + 1..]
+            let n = range_number(digits)?
+            if n > 65535 { fail std.Malformed { at: sep + 4 + host_end } }
+            port = .Some(n.to_u16())
+        }
+        .Tuple { scheme: std.text.ascii_lower_str(scheme.clone()), host: std.text.ascii_lower_str(host.clone()), port }
+    }
+    fn encode(x: Origin) -> str {
+        match x {
+            .Null => "null",
+            .Tuple { scheme, host, port } => match port {
+                .Some(p) => "${scheme}://${host}:${p}",
+                .None => "${scheme}://${host}",
+            },
+        }
+    }
+}
+
+/// `Referer`: the address of the page the request came from, as sent.
+pub struct Referer { pub uri: str }
+
+impl HeaderValue for Referer {
+    fn header_name() -> str { "referer" }
+    fn decode(values: Vec<str>) -> Referer fails { std.Malformed } {
+        let value = just_one(values)?
+        if value.is_empty() { fail std.Malformed { at: 0 } }
+        for i in 0..value.len() {
+            let b = value.byte(i)
+            if b <= ' ' || b >= 127 { fail std.Malformed { at: i } }
+        }
+        Referer { uri: value.to_owned() }
+    }
+    fn encode(x: Referer) -> str { x.uri.clone() }
+}

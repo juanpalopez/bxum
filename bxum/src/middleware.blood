@@ -1,0 +1,145 @@
+/// Middleware: code that runs around the handlers of a group of routes.
+///
+/// A layer ([[Router.layer]], [[Router.map_request]], ..) wraps the routes it is given, their
+/// `405` answers, their fallbacks, and the app's `404` when it holds every route of the app. A
+/// route layer ([[Router.route_layer]], [[Router.require]], ..) wraps the routes alone. Of two
+/// layers, the outer one sees the request first and the response last. Middleware sees the head of
+/// a [[Router.stream]] answer only.
+namespace bxum
+
+/// Wraps the routes of `routes` in `middleware`, which gets the request and a function that
+/// answers it with the inner layers and the handler:
+///
+///     fn timing(mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response
+///         needs { std.sys.Clock } {
+///         let start = std.time.Timer.start()
+///         let res = next(mut req)
+///         res.headers.insert("server-timing", "app;dur=${start.elapsed_ms()}")
+///         res
+///     }
+///     r.layer(timing, { mut r => r.get("/users/{id}", show_user) })
+///
+/// `middleware` is a named function, as Blood takes no closure that takes a closure;
+/// [[Router.layer_with]] hands it state.
+pub fn Router.layer(
+    mut r: Router,
+    middleware: (mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    r.wrap(true, middleware, routes)
+}
+
+/// Like [[Router.layer]], for the routes alone: a `405`, a `404` or a fallback does not go
+/// through `middleware`.
+pub fn Router.route_layer(
+    mut r: Router,
+    middleware: (mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    r.wrap(false, middleware, routes)
+}
+
+priv fn Router.wrap(
+    mut r: Router,
+    is_layer: bool,
+    middleware: (mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    let .Some(mark) = enter_layer(mut r, is_layer) else { return }
+    if runs_middleware(r, is_layer) {
+        let req = std.mem.replace(mut r.req, empty_request())
+        let out = middleware(mut req, { mut q => answer_inner(mut r, mut q, routes) })
+        r.req = move req
+        r.out = .Some(move out)
+    } else {
+        routes(mut r)
+    }
+    leave_layer(mut r, mark, is_layer)
+}
+
+/// [[Router.layer]] with a middleware that borrows `state` (axum's `from_fn_with_state`).
+pub fn Router.layer_with<S: ?Discard>(
+    mut r: Router,
+    state: S,
+    middleware: (S, mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    r.wrap_with(true, state, middleware, routes)
+}
+
+/// [[Router.route_layer]] with a middleware that borrows `state`.
+pub fn Router.route_layer_with<S: ?Discard>(
+    mut r: Router,
+    state: S,
+    middleware: (S, mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    r.wrap_with(false, state, middleware, routes)
+}
+
+priv fn Router.wrap_with<S: ?Discard>(
+    mut r: Router,
+    is_layer: bool,
+    state: S,
+    middleware: (S, mut Request, (mut Request) -> Response) -> Response from {},
+    routes: (mut Router) -> (),
+) {
+    let .Some(mark) = enter_layer(mut r, is_layer) else { return }
+    if runs_middleware(r, is_layer) {
+        let req = std.mem.replace(mut r.req, empty_request())
+        let out = middleware(state, mut req, { mut q => answer_inner(mut r, mut q, routes) })
+        r.req = move req
+        r.out = .Some(move out)
+    } else {
+        routes(mut r)
+    }
+    leave_layer(mut r, mark, is_layer)
+}
+
+/// A layer that runs `f` on the request before the routes of `routes` see it. `f` may change
+/// the request, or answer in their place with `.Err(response)`.
+pub fn Router.map_request(mut r: Router, f: (mut Request) -> Result<(), Response> from {}, routes: (mut Router) -> ()) {
+    let .Some(mark) = enter_layer(mut r, true) else { return }
+    if runs_middleware(r, true) {
+        match f(mut r.req) {
+            .Ok(_) => routes(mut r),
+            .Err(res) => { r.out = .Some(res) },
+        }
+    } else {
+        routes(mut r)
+    }
+    leave_layer(mut r, mark, true)
+}
+
+/// A layer that runs `f` on every response of the routes of `routes`, their `405`s and fallbacks
+/// included.
+pub fn Router.map_response(mut r: Router, f: (mut Response) -> (), routes: (mut Router) -> ()) {
+    let .Some(mark) = enter_layer(mut r, true) else { return }
+    routes(mut r)
+    if runs_middleware(r, true) {
+        let res = take_answer(mut r)
+        f(mut res)
+        r.out = .Some(move res)
+    }
+    leave_layer(mut r, mark, true)
+}
+
+/// A route layer that lets a request through to the routes of `routes` only if `A` extracts from
+/// it, and otherwise answers with the rejection (axum's `from_extractor`). The body stays for the
+/// handler, even when `A` reads it.
+pub fn Router.require<A: FromRequest>(mut r: Router, routes: (mut Router) -> ()) {
+    let .Some(mark) = enter_layer(mut r, false) else { return }
+    if runs_middleware(r, false) {
+        let kept = r.req.body.clone()
+        match try A.from_request(mut r.req) {
+            .Ok(_) => {
+                r.req.body = kept
+                routes(mut r)
+            },
+            .Err(e) => { r.out = .Some(e.into_response()) },
+        }
+    } else {
+        routes(mut r)
+    }
+    leave_layer(mut r, mark, false)
+}

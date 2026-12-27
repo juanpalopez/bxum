@@ -1,0 +1,126 @@
+namespace bxum
+
+@derive(Params, Eq, Show)
+priv struct FormTestPagination { size: Option<u64>, page: Option<u64> }
+
+@derive(Params)
+priv struct FormTestPayload { a: i32 }
+
+@derive(Params)
+priv struct FormTestValues { @Params(rename: "value") values: Vec<str> }
+
+@derive(Params, Eq, Show)
+priv struct FormTestLogin { username: str, password: str, remember: bool = false }
+
+priv fn form_test_request(method: Method, target: str, content_type: str, body: str) -> Request {
+    let req = Request.new(method, target).with_body(body)
+    if !content_type.is_empty() { req.headers.append("content-type", content_type) }
+    req
+}
+
+priv fn form_test_of<T: Params>(move req: Request) -> Result<T, Rejection> from {} {
+    match try req.extract<Form<T>>() {
+        .Ok(f) => .Ok(f.value),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn form_test_error<T: Params>(move req: Request) -> str {
+    match try req.extract<Form<T>>() {
+        .Ok(_) => "ok",
+        .Err(e) => "${e.status().as_u16()} ${e.message}",
+    }
+}
+
+priv fn form_test_raw(move req: Request) -> str {
+    match try req.extract<RawForm>() {
+        .Ok(f) => std.text.from_utf8_lossy(f.bytes),
+        .Err(e) => "${e.status().as_u16()} ${e.message}",
+    }
+}
+
+/// Sends `value` as the body of a POST, encoded by `Form`'s own response.
+priv fn form_test_round_trip(value: FormTestPagination) -> FormTestPagination fails { Rejection } {
+    let res = IntoResponse.into_response(Form { value: value.clone() })
+    assert res.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    form_test_of<FormTestPagination>(form_test_request(.Post, "http://example.com/test", "application/x-www-form-urlencoded", res.text()))?
+}
+
+test "form: GET and HEAD read the query" {
+    assert form_test_of<FormTestPagination>(Request.new(.Get, "http://example.com/test"))? == FormTestPagination { size: .None, page: .None }
+    assert form_test_of<FormTestPagination>(Request.new(.Get, "http://example.com/test?size=10"))? == FormTestPagination { size: .Some(10), page: .None }
+    assert form_test_of<FormTestPagination>(Request.new(.Head, "/test?size=10&page=20"))? == FormTestPagination { size: .Some(10), page: .Some(20) }
+}
+
+test "form: other methods read the body" {
+    for v in [FormTestPagination { size: .None, page: .None }, FormTestPagination { size: .Some(10), page: .None }, FormTestPagination { size: .Some(10), page: .Some(20) }] {
+        assert form_test_round_trip(v)? == v
+    }
+    let login = form_test_of<FormTestLogin>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "username=user&password=secure%20password+1"))?
+    assert login == FormTestLogin { username: "user", password: "secure password 1", remember: false }
+}
+
+test "form: the content type must say so" {
+    let pagination = "size=10"
+    assert form_test_error<FormTestPagination>(form_test_request(.Post, "/", "application/json", pagination)) == "415 Form requests must have `Content-Type: application/x-www-form-urlencoded`"
+    assert form_test_error<FormTestPagination>(form_test_request(.Post, "/", "", pagination)) == "415 Form requests must have `Content-Type: application/x-www-form-urlencoded`"
+    assert form_test_error<FormTestPagination>(form_test_request(.Put, "/", "application/x-www-form-urlencodedx", pagination)) == "415 Form requests must have `Content-Type: application/x-www-form-urlencoded`"
+    assert form_test_of<FormTestPagination>(form_test_request(.Post, "/", "Application/X-WWW-Form-Urlencoded; charset=utf-8", pagination))?.size == .Some(10)
+    assert form_test_of<FormTestPagination>(form_test_request(.Patch, "/", "application/x-www-form-urlencoded ;charset=UTF-8", pagination))?.size == .Some(10)
+}
+
+priv fn form_test_app(mut r: Router) { r.on(MethodFilter.GET.or(MethodFilter.POST), "/", { (_: Form<FormTestPayload>) -> () => () }) }
+
+test "form: deserialize errors answer 400 for a query and 422 for a body" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/?a=false"), form_test_app)?
+        assert res.status == .BadRequest
+        assert res.text() == "Failed to deserialize form: a: invalid digit found in string"
+        let res = oneshot(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=false"), form_test_app)?
+        assert res.status == .UnprocessableEntity
+        assert res.text() == "Failed to deserialize form body: a: invalid digit found in string"
+    }
+}
+
+test "form: repeated keys, escapes and empty values in a body" {
+    let v = form_test_of<FormTestValues>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "value=one&value=two"))?
+    assert v.values == ["one", "two"]
+    let empty = form_test_of<FormTestPagination>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", ""))?
+    assert empty == FormTestPagination { size: .None, page: .None }
+    assert form_test_of<FormTestPagination>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "size=&page=2"))? == FormTestPagination { size: .None, page: .Some(2) }
+    assert form_test_error<FormTestPayload>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=1&a=2")) == "422 Failed to deserialize form body: duplicate field `a`"
+    assert form_test_error<FormTestPayload>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=%zz")) == "422 Failed to deserialize form body: invalid percent-encoding or UTF-8"
+    assert form_test_error<FormTestPayload>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=%ff")) == "422 Failed to deserialize form body: invalid percent-encoding or UTF-8"
+    assert form_test_error<FormTestPayload>(form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=2147483648")) == "422 Failed to deserialize form body: a: number too large to fit in target type"
+    let bad = Request.new(.Post, "/").with_header("content-type", "application/x-www-form-urlencoded").with_body([0x61u8, 0x3du8, 0xffu8])
+    assert form_test_error<FormTestPayload>(move bad) == "422 Failed to deserialize form body: invalid UTF-8"
+}
+
+test "form: a body is read once and within its limit" {
+    let req = form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=1")
+    assert (try req.extract<Form<FormTestPayload>>()) is .Ok(Form { value: FormTestPayload { a: 1 } })
+    assert (try req.extract<Form<FormTestPayload>>()) is .Err(Rejection { kind: .BodyTaken, .. })
+    let big = form_test_request(.Post, "/", "application/x-www-form-urlencoded", "a=1")
+    big.body = .TooLarge { limit: 2 }
+    assert form_test_error<FormTestPayload>(move big) == "413 Failed to buffer the request body: length limit exceeded"
+}
+
+test "form: as a response" {
+    let res = IntoResponse.into_response(Form { value: FormTestLogin { username: "a b", password: "x&y=z*~", remember: true } })
+    assert res.status == .Ok
+    assert res.headers.get("content-type") == .Some("application/x-www-form-urlencoded")
+    assert res.text() == "username=a+b&password=x%26y%3Dz*%7E&remember=true"
+    let list: Vec<(str, str)> = [("k", "ü"), ("k", "2")]
+    let pairs = IntoResponse.into_response(Form { value: list })
+    assert pairs.text() == "k=%C3%BC&k=2"
+}
+
+test "raw form: the query of GET and HEAD, else the body" {
+    assert form_test_raw(Request.new(.Get, "http://example.com/test")) == ""
+    assert form_test_raw(Request.new(.Get, "http://example.com/test?page=0&size=10")) == "page=0&size=10"
+    assert form_test_raw(Request.new(.Head, "http://example.com/test")) == ""
+    assert form_test_raw(Request.new(.Head, "http://example.com/test?page=0&size=10")) == "page=0&size=10"
+    assert form_test_raw(form_test_request(.Post, "/test", "application/x-www-form-urlencoded", "")) == ""
+    assert form_test_raw(form_test_request(.Post, "/test", "application/x-www-form-urlencoded", "username=user&password=secure%20password")) == "username=user&password=secure%20password"
+    assert form_test_raw(form_test_request(.Post, "/test", "", "page=0&size=10")) == "415 Form requests must have `Content-Type: application/x-www-form-urlencoded`"
+}

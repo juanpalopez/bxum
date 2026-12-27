@@ -1,0 +1,107 @@
+namespace bxum
+
+priv const REPLIES_EXAMPLE_URL: str = "https://example.com"
+
+/// Answers `GET /` with `handler` through the router, as a client would see it.
+priv fn replies_get<R: IntoResponse>(handler: () -> R) -> Response needs { std.sys.Net } fails { RouteError } {
+    oneshot(Request.new(.Get, "/"), { mut r => r.on0(MethodFilter.GET, "/", handler) })?
+}
+
+test "html is text/html with a charset" {
+    let res = Html { text: "<p>hi</p>" }.into_response()
+    assert res.status == .Ok
+    assert res.headers.get("content-type") == .Some("text/html; charset=utf-8")
+    assert res.text() == "<p>hi</p>"
+}
+
+test "redirects have the right status codes" {
+    assert Redirect.to(REPLIES_EXAMPLE_URL).status_code() == .SeeOther
+    assert Redirect.temporary(REPLIES_EXAMPLE_URL).status_code() == .TemporaryRedirect
+    assert Redirect.permanent(REPLIES_EXAMPLE_URL).status_code() == .PermanentRedirect
+}
+
+test "redirects keep their location" {
+    assert Redirect.permanent(REPLIES_EXAMPLE_URL).location() == REPLIES_EXAMPLE_URL
+    assert Redirect.permanent("/redirect").location() == "/redirect"
+    let res = Redirect.to("/next").into_response()
+    assert res.headers.get("location") == .Some("/next")
+    assert res.bytes().is_empty()
+}
+
+test "a location with a line break answers 500" {
+    let res = Redirect.permanent("Axum is awesome, \n but newlines aren't allowed :(").into_response()
+    assert res.status == .InternalServerError
+    provide { std.sys.Net.Live } {
+        let res = replies_get({ => (Redirect.permanent("invalid\nlocation"), "body") })?
+        assert res.status == .InternalServerError
+        assert res.headers.get("location") is .None
+    }
+}
+
+test "a redirect part sets status and location and keeps the body" {
+    for (redirect, status) in [
+        (Redirect.to(REPLIES_EXAMPLE_URL), StatusCode.SeeOther),
+        (Redirect.permanent(REPLIES_EXAMPLE_URL), StatusCode.PermanentRedirect),
+        (Redirect.temporary(REPLIES_EXAMPLE_URL), StatusCode.TemporaryRedirect),
+    ] {
+        let res = IntoResponse.into_response((redirect.clone(), "body"))
+        assert res.status == status
+        assert res.headers.get("location") == .Some(REPLIES_EXAMPLE_URL)
+        assert res.text() == "body"
+    }
+}
+
+test "a status before a redirect part is applied first, so the redirect's status wins" {
+    // axum lets the explicit status win; bxum applies tuple parts left to right, so put the
+    // status last to override: `(Redirect.to(..), StatusCode.TemporaryRedirect, body)`.
+    let res = IntoResponse.into_response((Redirect.to(REPLIES_EXAMPLE_URL), StatusCode.TemporaryRedirect, "body"))
+    assert res.status == .TemporaryRedirect
+    assert res.headers.get("location") == .Some(REPLIES_EXAMPLE_URL)
+}
+
+test "no content is 204" {
+    assert NoContent {}.into_response().status == .NoContent
+}
+
+test "a status part overrides the status of the body" {
+    assert IntoResponse.into_response((StatusCode.SeeOther, StatusCode.NoContent)).status == .SeeOther
+    let location: Vec<(str, str)> = [("location", "foo")]
+    let res = IntoResponse.into_response((StatusCode.SeeOther, location, StatusCode.NoContent))
+    assert res.status == .SeeOther
+    assert res.headers.get("location") == .Some("foo")
+    assert IntoResponse.into_response((StatusCode.SeeOther, StatusCode.InternalServerError)).status == .SeeOther
+}
+
+test "a refused header answers 500 whatever the status part says" {
+    provide { std.sys.Net.Live } {
+        for bad in [("invalid header name", "value"), ("x-invalid", "bad\nvalue")] {
+            let res = replies_get({ =>
+                let valid: Vec<(str, str)> = [("x-valid", "value")]
+                (StatusCode.ImATeapot, valid, AppendHeaders { fields: [bad.clone()] }, "original body")
+            })?
+            assert res.status == .InternalServerError
+        }
+    }
+}
+
+test "append headers add to the fields already there" {
+    let base = HeaderMap.new()
+    base.append("set-cookie", "a=1")
+    let res = IntoResponse.into_response((base, AppendHeaders { fields: [("set-cookie", "b=2"), ("set-cookie", "c=3")] }, "x"))
+    assert res.headers.get_all("set-cookie") == ["a=1", "b=2", "c=3"]
+    let csv: Vec<(str, str)> = [("content-type", "text/csv")]
+    let replaced = IntoResponse.into_response((csv, "x"))
+    assert replaced.headers.get_all("content-type") == ["text/csv"]
+    let appended = IntoResponse.into_response((AppendHeaders { fields: [("content-type", "text/csv")] }, "x"))
+    assert appended.headers.get_all("content-type") == ["text/plain; charset=utf-8", "text/csv"]
+    assert AppendHeaders { fields: [("x-a", "1")] }.into_response().headers.get("x-a") == .Some("1")
+}
+
+test "result answers with either side" {
+    let ok: Result<str, StatusCode> = .Ok("fine")
+    assert ok.into_response().text() == "fine"
+    let err: Result<str, Response> = .Err(Redirect.to("/login").into_response())
+    let res = err.into_response()
+    assert res.status == .SeeOther
+    assert res.headers.get("location") == .Some("/login")
+}

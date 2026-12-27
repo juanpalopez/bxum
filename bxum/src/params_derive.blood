@@ -1,0 +1,304 @@
+/// `@derive(bxum.Params)` for structs and `@derive(bxum.FromParam)` for enums without fields,
+/// and the helpers the code they write calls.
+namespace bxum
+
+// Helpers of derived code. They are public so that a struct in another package can derive.
+
+/// Whether `p` has a pair named `key`.
+pub fn bxum.internal.param_has(p: ParamList, key: str) -> bool { p.pairs.any({ q => q.name == key }) }
+
+/// The position of the one pair named `key`; a second one fails.
+priv fn param_single(p: ParamList, key: str) -> Option<u64> fails { ParamError } {
+    let found: Option<u64> = .None
+    for i in 0..p.pairs.len() {
+        if p.pairs[i].name == key {
+            if found is .Some { fail ParamError { name: key.clone(), message: "duplicate field `${key}`" } }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn param_field<T: FromParam>(text: str, key: str) -> T from {} fails { ParamError } {
+    match try T.from_param(text) {
+        .Ok(v) => v,
+        .Err(e) => fail e.at_field(key),
+    }
+}
+
+/// The field `key`, which must be there once.
+pub fn bxum.internal.param_required<T: FromParam>(p: ParamList, key: str) -> T from {} fails { ParamError } {
+    let .Some(i) = param_single(p, key)? else { fail ParamError { name: key.clone(), message: "missing field `${key}`" } }
+    param_field<T>(p.pairs[i].value, key)?
+}
+
+/// The field `key`, which may be missing; so may its value be when `empty_is_none`.
+pub fn bxum.internal.param_optional<T: FromParam>(p: ParamList, key: str, empty_is_none: bool) -> Option<T> from {} fails { ParamError } {
+    let .Some(i) = param_single(p, key)? else { return .None }
+    if empty_is_none && p.pairs[i].value.is_empty() { return .None }
+    .Some(param_field<T>(p.pairs[i].value, key)?)
+}
+
+/// Every value named `key`, in order.
+pub fn bxum.internal.param_many<T: FromParam>(p: ParamList, key: str) -> Vec<T> from {} fails { ParamError } {
+    let out: Vec<T> = []
+    for q in p.pairs {
+        if q.name == key { out.push(param_field<T>(q.value, key)?) }
+    }
+    out
+}
+
+/// Writes the field `key`.
+pub fn bxum.internal.param_put<T: FromParam>(key: str, x: T, mut out: ParamList) {
+    out.pairs.push(PathParam { name: key.clone(), value: T.to_param(x) })
+}
+
+/// Writes the field `key` when it is `.Some`.
+pub fn bxum.internal.param_put_optional<T: FromParam>(key: str, x: Option<T>, mut out: ParamList) {
+    if x is .Some(v) { bxum.internal.param_put<T>(key, v, mut out) }
+}
+
+/// Writes the field `key` once per value.
+pub fn bxum.internal.param_put_many<T: FromParam>(key: str, xs: Vec<T>, mut out: ParamList) {
+    for v in xs { bxum.internal.param_put<T>(key, v, mut out) }
+}
+
+/// The error for `text` that names no variant; `expected` lists the names.
+pub fn bxum.internal.unknown_variant(text: str, expected: str) -> ParamError {
+    ParamError.invalid(text, "", "unknown variant `${text}`, expected ${expected}")
+}
+
+// The derivers.
+
+priv fn params_refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+@derive(Copy)
+priv enum ParamsFieldKind { One, Optional, Many }
+
+priv struct ParamsFieldPlan {
+    name: str,
+    key: str,
+    kind: ParamsFieldKind,
+    inner: std.meta.Ty,
+    ty: std.meta.Ty,
+    has_default: bool,
+    empty_is_none: bool,
+}
+
+priv fn params_plan_field(s: std.meta.Schema, f: std.meta.Field) -> ParamsFieldPlan fails { std.meta.Refused } {
+    if f.refined is .Some { fail params_refuse(f.name, "`bxum.Params` does not read refined fields") }
+    let key = std.meta.attr_str(f.attrs, "rename", f.name)?
+    if key.is_empty() { fail params_refuse(f.name, "`@bxum.Params(rename: ..)` must not be empty") }
+    let (kind, inner) = match std.meta.instance_item(s, f.ty, "std.Option") {
+        .Some(t) => (ParamsFieldKind.Optional, t),
+        .None => match std.meta.instance_item(s, f.ty, "std.Vec") {
+            .Some(t) => (ParamsFieldKind.Many, t),
+            .None => (ParamsFieldKind.One, f.ty),
+        },
+    }
+    if !(kind is .One) && (std.meta.instance_item(s, inner, "std.Option") is .Some || std.meta.instance_item(s, inner, "std.Vec") is .Some) {
+        fail params_refuse(f.name, "`bxum.Params` reads one level of `Option` or `Vec`")
+    }
+    ParamsFieldPlan {
+        name: f.name.clone(),
+        key,
+        kind,
+        inner,
+        ty: f.ty,
+        has_default: !(f.default is .Required),
+        empty_is_none: !std.meta.is_str(s, inner),
+    }
+}
+
+/// The expression that reads the field of `plan` from the list `p`.
+priv fn params_read(
+    mut b: std.meta.Builder,
+    p: std.meta.Expr,
+    plan: ParamsFieldPlan,
+    required: std.meta.Def,
+    optional: std.meta.Def,
+    many: std.meta.Def,
+) -> std.meta.Expr {
+    let key = plan.key.clone()
+    let inner = plan.inner
+    match plan.kind {
+        .One => quote { $(required)::<$(inner)>($p, $key)? },
+        .Optional => {
+            let empty_is_none = std.meta.bool_lit(mut b, plan.empty_is_none)
+            quote { $(optional)::<$(inner)>($p, $key, $empty_is_none)? }
+        },
+        .Many => quote { $(many)::<$(inner)>($p, $key)? },
+    }
+}
+
+/// An enum that is [[FromParam]] reads as one value, like a scalar.
+priv fn params_build_scalar(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let scalar = std.meta.declared_use(s, "bxum.internal.param_scalar")?
+    let put_scalar = std.meta.declared_use(s, "bxum.internal.param_put_scalar")?
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let p = std.meta.param(mut b, 0)
+    let from_body = quote { $(scalar)::<$(self_ty)>($p)? }
+    let x = std.meta.param(mut b, 0)
+    let list = std.meta.param(mut b, 1)
+    let to_body = std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+        callee: put_scalar,
+        type_args: [self_ty],
+        has_member: false,
+        member: "",
+        args: [std.meta.read_arg(x), std.meta.inout_arg(list)],
+    })
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "from_params", overflow: .Default, body: from_body },
+        std.meta.ImplFn { name: "to_params", overflow: .Default, body: to_body },
+    ])
+}
+
+priv fn params_build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "bxum.Params")?
+    let fields = match std.meta.def_info(s, s.target).shape {
+        .Struct { linear: false, fields } => fields,
+        .Struct { linear: true, .. } => fail params_refuse("", "`bxum.Params` cannot be derived for a linear struct"),
+        .Enum { linear: false, .. } => return params_build_scalar(s)?,
+        _ => fail params_refuse("", "`bxum.Params` is derived for structs, and for enums that derive `bxum.FromParam`"),
+    }
+    if fields.len() > 0 && std.meta.is_positional(fields.view_of()) {
+        fail params_refuse("", "`bxum.Params` reads fields by name; a tuple struct has none")
+    }
+    let has = std.meta.declared_use(s, "bxum.internal.param_has")?
+    let required = std.meta.declared_use(s, "bxum.internal.param_required")?
+    let optional = std.meta.declared_use(s, "bxum.internal.param_optional")?
+    let many = std.meta.declared_use(s, "bxum.internal.param_many")?
+    let put = std.meta.declared_use(s, "bxum.internal.param_put")?
+    let put_optional = std.meta.declared_use(s, "bxum.internal.param_put_optional")?
+    let put_many = std.meta.declared_use(s, "bxum.internal.param_put_many")?
+
+    let plans: Vec<ParamsFieldPlan> = []
+    let keys = Set.new<str>()
+    for f in fields {
+        let plan = params_plan_field(s, f)?
+        if !keys.insert(plan.key.clone()) { fail params_refuse(f.name, "two fields read the parameter `${plan.key}`") }
+        plans.push(plan)
+    }
+
+    let b = std.meta.builder(s)
+    let target = s.target
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+
+    // from_params(p: ParamList) -> Self: fields without a default first, in the struct literal;
+    // then each field with a default, if its parameter is there.
+    let p = std.meta.param(mut b, 0)
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        if plan.has_default { continue }
+        let read = params_read(mut b, p, plan, required, optional, many)
+        let slot = std.meta.numbered("bxum_field_", i)
+        steps.push(std.meta.Step.Let { name: slot.clone(), ty: plan.ty, value: read })
+        inits.push(std.meta.FieldInit { name: plan.name.clone(), value: std.meta.local(mut b, slot) })
+    }
+    let built = std.meta.quote_record(mut b, target, inits)
+    steps.push(std.meta.Step.Let { name: "bxum_out", ty: self_ty, value: built })
+    let out = std.meta.local(mut b, "bxum_out")
+    for plan in plans {
+        if !plan.has_default { continue }
+        let key = plan.key.clone()
+        let name = plan.name.clone()
+        let read = params_read(mut b, p, plan, required, optional, many)
+        steps.push(std.meta.Step.Do { expr: quote { if $(has)($p, $key) { $out.$name = $read } } })
+    }
+    let from_body = std.meta.seq(mut b, steps, out)
+
+    // to_params(x: Self, mut out: ParamList)
+    let x = std.meta.param(mut b, 0)
+    let list = std.meta.param(mut b, 1)
+    let writes: Vec<std.meta.Expr> = []
+    for plan in plans {
+        let key = plan.key.clone()
+        let inner = plan.inner
+        let value = std.meta.field_expr(mut b, x, plan.name)
+        let writer = match plan.kind { .One => put, .Optional => put_optional, .Many => put_many }
+        writes.push(std.meta.push_expr(mut b, std.meta.ExprNode.Call {
+            callee: writer,
+            type_args: [inner],
+            has_member: false,
+            member: "",
+            args: [std.meta.read_arg(std.meta.str_lit(mut b, key)), std.meta.read_arg(value), std.meta.inout_arg(list)],
+        }))
+    }
+    let to_body = if writes.is_empty() { std.meta.unit(mut b) } else { std.meta.block_stmts(mut b, writes) }
+
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "from_params", overflow: .Default, body: from_body },
+        std.meta.ImplFn { name: "to_params", overflow: .Default, body: to_body },
+    ])
+}
+
+/// The deriver of `@derive(bxum.Params)`.
+@budget(max_steps: 4000000)
+pub fn bxum.derive_params(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { params_build(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+/// serde's list of names: `` `a` ``, `` `a` or `b` ``, `` one of `a`, `b`, `c` ``.
+priv fn variant_list(names: Vec<str>) -> str {
+    if names.len() == 1 { return "`${names[0]}`" }
+    if names.len() == 2 { return "`${names[0]}` or `${names[1]}`" }
+    let out = "one of "
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+priv fn from_param_build(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "bxum.FromParam")?
+    let variants = match std.meta.def_info(s, s.target).shape {
+        .Enum { linear: false, variants } => variants,
+        _ => fail params_refuse("", "`bxum.FromParam` is derived for enums whose variants have no fields"),
+    }
+    if variants.is_empty() { fail params_refuse("", "`bxum.FromParam` needs at least one variant") }
+    let unknown = std.meta.declared_use(s, "bxum.internal.unknown_variant")?
+    let names: Vec<str> = []
+    let seen = Set.new<str>()
+    for v in variants {
+        if !v.fields.is_empty() { fail params_refuse(v.name, "`bxum.FromParam` reads variants without fields") }
+        let name = std.meta.attr_str(v.attrs, "rename", v.name)?
+        if name.is_empty() { fail params_refuse(v.name, "`@bxum.FromParam(rename: ..)` must not be empty") }
+        if !seen.insert(name.clone()) { fail params_refuse(v.name, "two variants are named `$name`") }
+        names.push(name)
+    }
+    let expected = variant_list(names)
+
+    let b = std.meta.builder(s)
+    let target = s.target
+    let text = std.meta.param(mut b, 0)
+    let chain = quote { fail $(unknown)($text, $expected) }
+    for k in 0..variants.len() {
+        let i = variants.len() - 1 - k
+        let name = names[i].clone()
+        let unit = std.meta.enum_unit(mut b, target, variants[i].name)
+        chain = std.meta.if_expr(mut b, quote { $text == $name }, unit, chain)
+    }
+
+    let x = std.meta.param(mut b, 0)
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..variants.len() {
+        let pat = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: target, variant: variants[i].name.clone(), fields: [] })
+        arms.push(std.meta.arm(mut b, pat, std.meta.str_lit(mut b, names[i])))
+    }
+    let to_body = std.meta.match_expr(mut b, x, arms)
+
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "from_param", overflow: .Default, body: chain },
+        std.meta.ImplFn { name: "to_param", overflow: .Default, body: to_body },
+    ])
+}
+
+/// The deriver of `@derive(bxum.FromParam)`.
+@budget(max_steps: 2000000)
+pub fn bxum.derive_from_param(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { from_param_build(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}

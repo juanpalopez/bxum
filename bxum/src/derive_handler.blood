@@ -1,0 +1,168 @@
+/// `@derive(bxum.Handler)`: a function of extractors becomes a handler of the whole request.
+///
+///     @derive(bxum.Handler)
+///     fn update(id: Path<u64>, body: Json<Change>) -> Json<User> needs { Users } fails { AppError }
+///
+///     r.handle(MethodFilter.PUT, "/users/{id}", Handler_for_update)
+///
+/// The deriver writes `Handler_for_update(mut req: bxum.Request) -> bxum.Response`, with the
+/// function's `needs`. It reads every parameter with its `FromRequest` in order and answers the
+/// first rejection, calls the function, and answers its result or any error it fails with; each of
+/// those must be `IntoResponse`. A `mut` parameter, or one marked `@bxum.Handler(state: true)`, is
+/// the app's state: it is not read from the request but comes first in the written function, with
+/// the same convention:
+///
+///     @derive(bxum.Handler)
+///     fn bump(mut hits: Hits, id: Path<u64>) -> str
+///
+///     r.handle(MethodFilter.POST, "/hits/{id}", { mut req => Handler_for_bump(mut hits, mut req) })
+///
+/// Like axum's `debug_handler`, it refuses at compile time what would not work: a parameter that is
+/// no extractor, a result that is no response, a [[Request]] parameter before another extracted
+/// one (it takes the whole request), and generic functions.
+namespace bxum
+
+/// What `@bxum.Handler(..)` may set on a parameter.
+@derive(Copy)
+pub struct Handler.Attrs {
+    /// The parameter is the app's state, handed in by the caller rather than read from the request.
+    pub state: bool = false,
+}
+
+/// The trait `@derive(bxum.Handler)` names; it writes `Handler_for_<name>`
+/// ([[derive_handler]]).
+@deriver(derive_handler, attrs: Handler.Attrs, uses: [Request, Response, Rejection, FromRequest, IntoResponse])
+pub trait Handler {}
+
+/// Writes `Handler_for_<name>` for a function with `@derive(bxum.Handler)`.
+@budget(max_steps: 2000000)
+priv fn derive_handler(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { handler_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn handler_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Fn { sig, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "`bxum.Handler` derives for a function, and not for a generic one" }
+    }
+    let request = std.meta.declared_use(s, "bxum.Request")?
+    let from_request = std.meta.declared_use(s, "bxum.FromRequest")?
+    let into_response = std.meta.declared_use(s, "bxum.IntoResponse")?
+    let rejection = std.meta.declared_use(s, "bxum.Rejection")?
+    let b = std.meta.builder(s)
+    let request_t = std.meta.named_ty(mut b, request)
+    let rejection_t = std.meta.named_ty(mut b, rejection)
+    let response_t = std.meta.named_ty(mut b, std.meta.declared_use(s, "bxum.Response")?)
+
+    // The state parameters come first, in their order, then the request.
+    let params: Vec<std.meta.ParamSig> = []
+    for p in sig.params {
+        if is_state(p)? {
+            params.push(std.meta.ParamSig { name: p.name.clone(), ty: p.ty, convention: p.convention, attrs: [], refined: .None })
+        }
+    }
+    let req = std.meta.param(mut b, params.len().to_u32())
+    params.push(std.meta.ParamSig { name: "bxum_req", ty: request_t, convention: .Inout, attrs: [], refined: .None })
+
+    let steps: Vec<std.meta.Step> = []
+    let args: Vec<std.meta.CallArg> = []
+    let state_at: u32 = 0
+    let request_seen = ""
+    for i in 0..sig.params.len() {
+        let p = sig.params[i]
+        if is_state(p)? {
+            args.push(std.meta.CallArg { convention: p.convention, value: std.meta.param(mut b, state_at) })
+            state_at += 1
+            continue
+        }
+        if !request_seen.is_empty() {
+            fail std.meta.Refused { field: request_seen, reason: "a `bxum.Request` parameter takes the whole request, so it must be the last one read from the request" }
+        }
+        if std.meta.ty_node(s, p.ty) is .Named { def, .. } && def.id == request.id { request_seen = p.name.clone() }
+        let call = std.meta.trait_call_typed(mut b, from_request, "from_request", [p.ty], [std.meta.inout_arg(req)])
+        let rejected = std.meta.trait_call_typed(mut b, into_response, "into_response", [rejection_t], [std.meta.CallArg { convention: .Move, value: std.meta.local(mut b, "bxum_rejection") }])
+        let give_up = std.meta.push_expr(mut b, .Return { value: rejected })
+        let caught = std.meta.arm(mut b, std.meta.bind_pat(mut b, "bxum_rejection"), give_up)
+        let read = std.meta.push_expr(mut b, .Propagate { value: call })
+        let value = std.meta.push_expr(mut b, .Try { body: read, arms: [caught], pass_on: false })
+        let name = std.meta.numbered("bxum_arg_", i)
+        args.push(std.meta.CallArg { convention: if p.convention is .Move { .Move } else { .Read }, value: std.meta.local(mut b, name) })
+        steps.push(.Let { name, ty: p.ty, value })
+    }
+
+    let target = s.target
+    let call = quote { $target(..$args) }
+    let ret = sig.return_type
+    let answer = if sig.fails.is_empty() { call } else { std.meta.push_expr(mut b, .Propagate { value: call }) }
+    let body = std.meta.trait_call_typed(mut b, into_response, "into_response", [ret], [std.meta.CallArg { convention: .Move, value: answer }])
+    if !sig.fails.is_empty() {
+        let arms = error_arms(s, mut b, into_response, sig.fails)?
+        body = std.meta.push_expr(mut b, .Try { body, arms, pass_on: false })
+    }
+    std.meta.define(b, params, response_t, std.meta.seq(mut b, steps, body))
+}
+
+priv fn is_state(p: std.meta.ParamSig) -> bool fails { std.meta.Refused } {
+    std.meta.is_inout(p.convention) || std.meta.attr_bool(p.attrs, "state")?
+}
+
+/// One `catch` arm per error the function fails with, each answering with the error's
+/// `IntoResponse`. The last error type is the only one left for its arm, so it binds whole; the
+/// others are taken apart and built again, as a `catch` pattern cannot bind a whole value.
+priv fn error_arms(s: std.meta.Schema, mut b: std.meta.Builder, into_response: std.meta.Def, fails: Vec<std.meta.Def>) -> Vec<std.meta.MatchArm> fails { std.meta.Refused } {
+    let arms: Vec<std.meta.MatchArm> = []
+    for i in 0..fails.len() {
+        let err = fails[i]
+        let err_t = std.meta.named_ty(mut b, err)
+        if i + 1 == fails.len() {
+            let pat = std.meta.bind_pat(mut b, "bxum_error")
+            let value = std.meta.local(mut b, "bxum_error")
+            let answer = std.meta.trait_call_typed(mut b, into_response, "into_response", [err_t], [std.meta.CallArg { convention: .Move, value }])
+            arms.push(std.meta.arm(mut b, pat, answer))
+            continue
+        }
+        let info = std.meta.def_info(s, err)
+        match info.shape {
+            .Struct { fields, .. } => {
+                let (pat, value) = rebuild(mut b, err, .None, fields)
+                let answer = std.meta.trait_call_typed(mut b, into_response, "into_response", [err_t], [std.meta.CallArg { convention: .Move, value }])
+                arms.push(std.meta.arm(mut b, pat, answer))
+            },
+            .Enum { variants, .. } => {
+                for v in variants {
+                    let (pat, value) = rebuild(mut b, err, .Some(v.name.clone()), v.fields)
+                    let answer = std.meta.trait_call_typed(mut b, into_response, "into_response", [err_t], [std.meta.CallArg { convention: .Move, value }])
+                    arms.push(std.meta.arm(mut b, pat, answer))
+                }
+            },
+            _ => fail std.meta.Refused { field: "", reason: "the error `${info.name}` must be a struct or an enum" },
+        }
+    }
+    arms
+}
+
+/// A pattern that binds every field of `ty` (or of its variant), and the value built again from
+/// them.
+priv fn rebuild(mut b: std.meta.Builder, ty: std.meta.Def, move variant: Option<str>, fields: Vec<std.meta.Field>) -> (std.meta.Pat, std.meta.Expr) {
+    let pfields: Vec<std.meta.PatField> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for k in 0..fields.len() {
+        let name = std.meta.numbered("bxum_error_", k)
+        inits.push(std.meta.FieldInit { name: fields[k].name.clone(), value: std.meta.local(mut b, name) })
+        pfields.push(std.meta.PatField { name: fields[k].name.clone(), pat: std.meta.bind_pat(mut b, name) })
+    }
+    let positional = std.meta.is_positional(fields.view_of())
+    match move variant {
+        .Some(v) => {
+            let pat = std.meta.push_pat(mut b, .Variant { ty, variant: v.clone(), fields: pfields })
+            let value = if positional { std.meta.positional_variant(mut b, ty, v, inits) } else {
+                std.meta.push_expr(mut b, .EnumInit { ty, type_args: [], variant: v, fields: inits })
+            }
+            (pat, value)
+        },
+        .None => {
+            let pat = std.meta.push_pat(mut b, .Struct { ty, fields: pfields })
+            (pat, std.meta.quote_record(mut b, ty, inits))
+        },
+    }
+}

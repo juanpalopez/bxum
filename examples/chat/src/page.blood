@@ -1,0 +1,32 @@
+namespace chat
+
+const PAGE: str = """
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>bxum chat</title>
+<style>
+  body { font: 16px system-ui; max-width: 40rem; margin: 2rem auto; padding: 0 1rem }
+  #log { min-height: 12rem; padding-left: 1.2rem }
+  input { font: inherit; width: 100%; box-sizing: border-box; padding: .5rem }
+</style>
+<h1>Chat</h1>
+<p><output id="count">0</output> here</p>
+<ul id="log"></ul>
+<form><input name="text" placeholder="Say something" autocomplete="off" autofocus></form>
+<script>
+  const name = prompt("Your name?") || "somebody";
+  const ws = new WebSocket("ws://" + location.host + "/ws?" + new URLSearchParams({ name }));
+  ws.onmessage = (e) => {
+    const li = document.createElement("li");
+    li.textContent = e.data;
+    document.getElementById("log").append(li);
+  };
+  document.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    ws.send(e.target.text.value);
+    e.target.reset();
+  };
+  new EventSource("/count").onmessage = (e) => { document.getElementById("count").value = e.data; };
+</script>
+"""

@@ -1,0 +1,115 @@
+namespace bxum
+
+priv fn cors_app(mut r: Router, options: Cors) {
+    r.cors(options, { mut r =>
+        r.on0(MethodFilter.GET, "/items", { => "items" })
+        r.on0(MethodFilter.POST, "/vary", { => Response.new(.Ok).with_header("vary", "accept") })
+    })
+}
+
+priv fn cors_ask(move req: Request, options: Cors) -> Response needs { std.sys.Net } fails { RouteError } {
+    oneshot(move req, { mut r => cors_app(mut r, options) })?
+}
+
+priv fn cors_site() -> Cors {
+    Cors {
+        allow_origin: .List { origins: ["https://a.example", "https://b.example"] },
+        allow_methods: .List { methods: MethodFilter.GET.or(MethodFilter.POST) },
+        allow_headers: .List { names: ["content-type", "x-token"] },
+        expose_headers: .List { names: ["x-total"] },
+        max_age: .Some(600),
+        ..Cors.new()
+    }
+}
+
+test "preflight is answered where no route takes OPTIONS" {
+    provide { std.sys.Net.Live } {
+        let req = Request.new(.Options, "/items")
+            .with_header("origin", "https://a.example")
+            .with_header("access-control-request-method", "POST")
+        let res = cors_ask(req, cors_site())?
+        assert res.status == .Ok
+        assert res.text() == ""
+        assert res.headers.get("access-control-allow-origin") == .Some("https://a.example")
+        assert res.headers.get("access-control-allow-methods") == .Some("GET,POST")
+        assert res.headers.get("access-control-allow-headers") == .Some("content-type,x-token")
+        assert res.headers.get("access-control-max-age") == .Some("600")
+        assert res.headers.get("vary") == .Some("origin, access-control-request-method, access-control-request-headers")
+        assert res.headers.get("access-control-expose-headers") is .None
+        assert res.headers.get("allow") is .None
+    }
+}
+
+test "preflight to a path no route has is answered when cors holds the app" {
+    provide { std.sys.Net.Live } {
+        let req = Request.new(.Options, "/nowhere").with_header("origin", "https://b.example")
+        let res = cors_ask(req, cors_site())?
+        assert res.status == .Ok
+        assert res.headers.get("access-control-allow-origin") == .Some("https://b.example")
+    }
+}
+
+test "simple requests get origin and exposed headers" {
+    provide { std.sys.Net.Live } {
+        let res = cors_ask(Request.new(.Get, "/items").with_header("origin", "https://a.example"), cors_site())?
+        assert res.text() == "items"
+        assert res.headers.get("access-control-allow-origin") == .Some("https://a.example")
+        assert res.headers.get("access-control-expose-headers") == .Some("x-total")
+        assert res.headers.get("access-control-allow-methods") is .None
+        let other = cors_ask(Request.new(.Get, "/items").with_header("origin", "https://evil.example"), cors_site())?
+        assert other.text() == "items"
+        assert other.headers.get("access-control-allow-origin") is .None
+        // A 405 still goes through the layer.
+        let wrong = cors_ask(Request.new(.Delete, "/items").with_header("origin", "https://a.example"), cors_site())?
+        assert wrong.status == .MethodNotAllowed
+        assert wrong.headers.get("access-control-allow-origin") == .Some("https://a.example")
+    }
+}
+
+test "vary joins the handler's vary" {
+    provide { std.sys.Net.Live } {
+        let res = cors_ask(Request.new(.Post, "/vary"), Cors.permissive())?
+        assert res.headers.get_all("vary") == ["accept", "origin, access-control-request-method, access-control-request-headers"]
+        assert res.headers.get("access-control-allow-origin") == .Some("*")
+        assert res.headers.get("access-control-expose-headers") == .Some("*")
+    }
+}
+
+test "permissive, mirror and exact origins" {
+    provide { std.sys.Net.Live } {
+        let pre = Request.new(.Options, "/items")
+            .with_header("origin", "https://x.example")
+            .with_header("access-control-request-method", "PATCH")
+            .with_header("access-control-request-headers", "x-a, x-b")
+        let any = cors_ask(pre, Cors.permissive())?
+        assert any.headers.get("access-control-allow-origin") == .Some("*")
+        assert any.headers.get("access-control-allow-methods") == .Some("*")
+        assert any.headers.get("access-control-allow-headers") == .Some("*")
+        let pre = Request.new(.Options, "/items")
+            .with_header("origin", "https://x.example")
+            .with_header("access-control-request-method", "PATCH")
+            .with_header("access-control-request-headers", "x-a, x-b")
+        let mirror = cors_ask(pre, Cors.very_permissive())?
+        assert mirror.headers.get("access-control-allow-origin") == .Some("https://x.example")
+        assert mirror.headers.get("access-control-allow-methods") == .Some("PATCH")
+        assert mirror.headers.get("access-control-allow-headers") == .Some("x-a, x-b")
+        assert mirror.headers.get("access-control-allow-credentials") == .Some("true")
+        let exact = cors_ask(Request.new(.Get, "/items"), Cors { allow_origin: .Exact { origin: "https://only.example" }, ..Cors.new() })?
+        assert exact.headers.get("access-control-allow-origin") == .Some("https://only.example")
+    }
+}
+
+test "credentials with a wildcard are refused" {
+    provide { std.sys.Net.Live } {
+        let bad = Cors { allow_credentials: true, ..Cors.permissive() }
+        match try cors_ask(Request.new(.Get, "/items"), bad) {
+            .Err(.BadPattern { reason, .. }) => assert reason.contains("Allow-Credentials: true` with `Access-Control-Allow-Headers: *`"),
+            _ => assert false,
+        }
+        let star = Cors { allow_origin: .List { origins: ["*"] }, ..Cors.new() }
+        assert (try cors_ask(Request.new(.Get, "/items"), star)) is .Err(_)
+        let fine = Cors { allow_credentials: true, ..cors_site() }
+        let res = cors_ask(Request.new(.Get, "/items").with_header("origin", "https://a.example"), fine)?
+        assert res.headers.get("access-control-allow-credentials") == .Some("true")
+    }
+}

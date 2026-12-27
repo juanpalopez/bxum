@@ -1,0 +1,42 @@
+/// `@derive(bxum.FromRequest)`: a struct whose fields are extractors is one too.
+namespace bxum
+
+/// Writes [[FromRequest]] for a struct: each field is read with its own `FromRequest`, in the order
+/// the fields are written, and the first rejection is the struct's. A field that sets
+/// `@bxum.FromRequest(from_request: f)` is read with `f` instead, a function
+/// `(mut req: bxum.Request) -> Field fails { bxum.Rejection }`.
+@budget(max_steps: 2000000)
+priv fn derive_from_request(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { from_request_plan(s)? } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+priv fn from_request_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { linear: false, fields } => fields,
+        .Struct { linear: true, .. } => fail std.meta.Refused { field: "", reason: "a `linear` struct cannot be read out of a request" },
+        _ => fail std.meta.Refused { field: "", reason: "`bxum.FromRequest` derives for a struct; write the impl by hand for an enum" },
+    }
+    let b = std.meta.builder(s)
+    let req = std.meta.param(mut b, 0)
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let call = std.meta.call_or_override(mut b, f.attrs, s.trait_def, "from_request", .Some(f.ty), [std.meta.inout_arg(req)])?
+        let value = std.meta.push_expr(mut b, .Propagate { value: call })
+        let name = std.meta.numbered("bxum_field_", i)
+        let local = std.meta.local(mut b, name)
+        steps.push(.Let { name, ty: f.ty, value })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: local })
+    }
+    let target = s.target
+    let tail = if std.meta.is_positional(fields.view_of()) {
+        let args = [std.meta.CallArg { convention: .Move, value: init.value } for init in inits]
+        quote { $target(..$args) }
+    } else {
+        std.meta.quote_record(mut b, target, inits)
+    }
+    let body = std.meta.seq(mut b, steps, tail)
+    std.meta.emit_one(b, "from_request", .Default, body)
+}

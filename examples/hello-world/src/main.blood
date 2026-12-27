@@ -1,0 +1,9 @@
+namespace hello_world
+
+fn app(mut r: bxum.Router) {
+    r.get0("/", { => "Hello, World!" })
+}
+
+pub fn main() needs { bxum.Peers } fails { bxum.ServeError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } { bxum.serve(3000, { mut r => app(mut r) })? }
+}

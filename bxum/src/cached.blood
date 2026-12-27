@@ -1,0 +1,35 @@
+/// `Cached<T>`: an extractor read once per request (axum-extra's `Cached`).
+namespace bxum
+
+/// `T`, read with its `FromRequest` the first time a request asks for it and kept in the request's
+/// [[Extensions]], so extractors that each need a `T` (a session, say) share one. There is one per
+/// type, and it lives as long as the request.
+///
+///     @derive(bind.Pack)
+///     struct Session { id: u64 }
+///     impl bxum.ExtensionKey for Session { fn extension_key() -> str { "app.Session" } }
+///     impl bxum.FromRequest for Session { .. }
+///
+///     r.on2(MethodFilter.GET, "/", { (user: CurrentUser, s: bxum.Cached<Session>) => .. })
+pub struct Cached<T> { pub value: T }
+
+/// What [[Extensions]] keeps for a `Cached<T>`: apart from a plain `T` a middleware inserted.
+priv struct CachedEntry<T> { value: T }
+
+impl<T: ExtensionKey> ExtensionKey for CachedEntry<T> {
+    fn extension_key() -> str { "bxum.Cached ${ExtensionKey.extension_key<T>()}" }
+}
+
+impl<T: bind.Pack> bind.Pack for CachedEntry<T> {
+    fn pack(x: CachedEntry<T>, mut out: buf<u8>) { T.pack(x.value, mut out) }
+    fn unpack(bytes: [u8], mut r: bind.Reader) -> CachedEntry<T> fails { std.Malformed } { CachedEntry { value: T.unpack(bytes, mut r)? } }
+}
+
+impl<T: ExtensionKey + bind.Pack + FromRequest> FromRequest for Cached<T> {
+    fn from_request(mut req: Request) -> Cached<T> fails { Rejection } {
+        if req.extensions.get<CachedEntry<T>>() is .Some(entry) { return Cached { value: entry.value } }
+        let entry = CachedEntry { value: FromRequest.from_request<T>(mut req)? }
+        req.extensions.insert(entry)
+        Cached { value: entry.value }
+    }
+}

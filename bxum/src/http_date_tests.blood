@@ -1,0 +1,33 @@
+namespace bxum
+
+test "http date: the three forms" {
+    assert http_date_secs("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784_111_777)
+    assert http_date_secs("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784_111_777)
+    assert http_date_secs("Sun Nov  6 08:49:37 1994") == .Some(784_111_777)
+    assert http_date_secs("Sat, 29 Oct 1994 19:43:31 GMT") == .Some(783_459_811)
+    assert http_date_secs("Thu, 01 Jan 1970 00:00:00 GMT") == .Some(0)
+    assert parse_http_date("Wed Dec 31 23:59:59 1969")?.ns == -1_000_000_000
+    assert http_date_secs("Thursday, 01-Jan-70 00:00:00 GMT") == .Some(0)
+    // Two-digit years below 70 are this century's.
+    assert http_date_secs("Friday, 01-Jan-38 00:00:00 GMT") == .Some(2_145_916_800)
+    assert http_date_secs("Tue Feb 29 12:00:00 2000") == .Some(951_825_600)
+}
+
+test "http date: refuses malformed dates" {
+    for text in [
+        "", "not-a-date", "Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Nov 1994 08:49:37 GMT ", "Sun, 6 Nov 1994 08:49:37 GMT",
+        "Xyz, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Foo 1994 08:49:37 GMT", "Sun, 30 Feb 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 24:00:00 GMT", "Sun, 06 Nov 1994 08:60:00 GMT", "Sun, 00 Nov 1994 08:49:37 GMT",
+        "Sunday, 06-Nov-1994 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 GMT", "Sun Nov 6 08:49:37 1994",
+        "Sun Nov  6 08:49:37 94", "Sun, 06 Nov 9999 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:3x GMT",
+    ] {
+        assert (try parse_http_date(text)) is .Err(_)
+    }
+}
+
+test "http date: format" {
+    assert format_http_date(std.time.Timestamp { ns: 784_111_777_123_000_000 }) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert format_http_date(std.time.Timestamp { ns: 0 }) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    let t = parse_http_date("Tue, 29 Feb 2000 12:00:00 GMT")?
+    assert format_http_date(t) == "Tue, 29 Feb 2000 12:00:00 GMT"
+}

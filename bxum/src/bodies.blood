@@ -1,0 +1,23 @@
+/// The request body as text or bytes.
+namespace bxum
+
+/// The body as text; a body that is not UTF-8 is rejected with `400`.
+impl FromRequest for str {
+    fn from_request(mut req: Request) -> str fails { Rejection } {
+        let body = req.take_body()?
+        match try body.into_str() {
+            .Ok(text) => text,
+            .Err(e) => fail Rejection.new(.InvalidUtf8, "Request body didn't contain valid UTF-8: invalid utf-8 sequence at byte ${e.at}"),
+        }
+    }
+}
+
+/// The body's bytes.
+impl FromRequest for Vec<u8> {
+    fn from_request(mut req: Request) -> Vec<u8> fails { Rejection } { req.take_body()? }
+}
+
+/// The body's bytes.
+impl FromRequest for std.bytes.Bytes {
+    fn from_request(mut req: Request) -> std.bytes.Bytes fails { Rejection } { std.bytes.Bytes.from_vec(req.take_body()?) }
+}

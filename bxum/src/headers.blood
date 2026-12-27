@@ -1,0 +1,78 @@
+/// Header fields of requests and responses, in the order they were added.
+namespace bxum
+
+@derive(Eq, Show)
+pub struct Header { pub name: str, pub value: str }
+
+/// Header names are kept in lower case, so lookups compare bytes. A name may repeat.
+@derive(Eq, Show, Default)
+pub struct HeaderMap {
+    priv fields: Vec<Header> = [],
+    priv refused: bool = false,
+}
+
+pub fn HeaderMap.new() -> HeaderMap { HeaderMap {} }
+
+pub fn HeaderMap.len(h: HeaderMap) -> u64 { h.fields.len() }
+
+/// Whether a field was refused (see [[HeaderMap.append]]).
+pub fn HeaderMap.is_refused(h: HeaderMap) -> bool { h.refused }
+
+pub fn HeaderMap.is_empty(h: HeaderMap) -> bool { h.fields.is_empty() }
+
+/// The first value under `name`, which must be in lower case.
+pub fn HeaderMap.get(h: HeaderMap, name: str) -> Option<view str> {
+    for f in h.fields { if f.name == name { return .Some(f.value) } }
+    .None
+}
+
+pub fn HeaderMap.contains(h: HeaderMap, name: str) -> bool { h.get(name) is .Some }
+
+/// Every value under `name`, in order.
+pub fn HeaderMap.get_all(h: HeaderMap, name: str) -> Vec<str> { [f.value.clone() for f in h.fields if f.name == name] }
+
+/// All fields, in order.
+pub fn HeaderMap.fields(h: HeaderMap) -> [Header] { h.fields.view_of() }
+
+/// Adds a field and keeps the ones already under `name`.
+///
+/// A field that could never be sent, such as a value with a line break in it, is left out and
+/// marks the map, and the server answers 500 in place of a marked response.
+pub fn HeaderMap.append(mut h: HeaderMap, name: str, value: str) {
+    if !is_field_name(name) || !is_field_value(value) {
+        h.refused = true
+        return
+    }
+    h.fields.push(Header { name: std.text.ascii_lower_str(name), value: value.clone() })
+}
+
+/// Replaces every field under `name` with one.
+pub fn HeaderMap.insert(mut h: HeaderMap, name: str, value: str) {
+    h.remove(name)
+    h.append(name, value)
+}
+
+pub fn HeaderMap.remove(mut h: HeaderMap, name: str) { h.fields.retain({ f => !std.text.eq_ignore_ascii_case(f.name, name) }) }
+
+/// RFC 9110 section 5.6.2: `token`.
+pub fn is_field_name(name: [u8]) -> bool {
+    if name.is_empty() { return false }
+    for b in name { if !is_token_byte(b) { return false } }
+    true
+}
+
+pub fn is_token_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || match b {
+        '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '-' | '.' | '^' | '_' | '`' | '|' | '~' => true,
+        _ => false,
+    }
+}
+
+/// Whether `value` can be sent as a field value: no control bytes except tab.
+pub fn is_field_value(value: [u8]) -> bool {
+    for b in value { if (b < 32 && b != '\t') || b == 127 { return false } }
+    true
+}
+
+/// Marks the map as unsendable (see [[HeaderMap.append]]).
+pub fn HeaderMap.refuse(mut h: HeaderMap) { h.refused = true }

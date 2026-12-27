@@ -1,0 +1,51 @@
+/// Request logging, as tower-http's `TraceLayer` does it: one `std.Log` record per request.
+namespace bxum
+
+/// How [[Router.trace_http]] logs.
+@derive(Eq, Show)
+pub struct TraceOptions {
+    pub target: str = "bxum.request",
+    /// The level of a response below 400.
+    pub success: std.log.Level = .Info,
+    /// The level of a 4xx response.
+    pub client_error: std.log.Level = .Warn,
+    /// The level of a 5xx response.
+    pub server_error: std.log.Level = .Error,
+    /// Also logs every request and response header, as `request.<name>` and `response.<name>`
+    /// fields, except those [[Router.sensitive_headers]] names.
+    pub log_headers: bool = false,
+}
+
+/// Logs one record per request to `routes`: `method`, `uri`, `matched_path` (when a route
+/// matched), `status` and `latency_us`. A valid `traceparent` header becomes the record's span
+/// context, so the record joins the caller's trace.
+pub fn Router.trace_http(mut r: Router, options: TraceOptions, routes: (mut Router) -> ()) needs { std.Log, std.sys.Clock } {
+    r.layer_with(options, trace_layer, routes)
+}
+
+priv fn trace_layer(o: TraceOptions, mut req: Request, next: (mut Request) -> Response) -> Response needs { std.Log, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    let method = req.method.as_str().to_owned()
+    let uri = req.uri.path.clone()
+    let matched: str = match req.matched_path() { .Some(p) => p.to_owned(), .None => "" }
+    let ctx: Option<std.log.SpanContext> = match req.headers.get("traceparent") { .Some(v) => std.log.SpanContext.parse_traceparent(v), .None => .None }
+    let sensitive = req.extensions.get<SensitiveHeaders>() ?? SensitiveHeaders {}
+    let sent = if o.log_headers { req.headers.clone() } else { HeaderMap.new() }
+    let res = next(mut req)
+    let elapsed_us = timer.elapsed_ns() / 1000
+    let code = res.status.as_u16()
+    let level = if code >= 500 { o.server_error } else if code >= 400 { o.client_error } else { o.success }
+    if !std.Log.enabled(level, o.target) { return res }
+    let extra: Vec<Header> = []
+    if o.log_headers {
+        for f in sent.fields() { if !sensitive.names.contains(f.name) { extra.push(Header { name: "request.${f.name}", value: f.value.clone() }) } }
+        for f in res.headers.fields() { if !sensitive.names.contains(f.name) { extra.push(Header { name: "response.${f.name}", value: f.value.clone() }) } }
+    }
+    let fields: Vec<std.log.Field> = [.Str("method", method), .Str("uri", uri)]
+    if !matched.is_empty() { fields.push(.Str("matched_path", matched)) }
+    fields.push(.Uint("status", code.to_u64()))
+    fields.push(.Uint("latency_us", elapsed_us))
+    for h in extra { fields.push(.Str(h.name, h.value)) }
+    std.Log.log(level, o.target, "request", fields, ctx)
+    res
+}

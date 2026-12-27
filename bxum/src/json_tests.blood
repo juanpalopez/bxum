@@ -1,0 +1,104 @@
+namespace bxum
+
+@derive(std.Json)
+priv struct JsonTestInput { foo: str }
+
+@derive(std.Json)
+priv struct JsonTestBar { x: i32, y: i32 }
+
+@derive(std.Json)
+priv struct JsonTestFoo { a: i32, b: Vec<JsonTestBar> }
+
+priv fn json_test_app(mut r: Router) {
+    r.on(MethodFilter.POST, "/", { (input: Json<JsonTestInput>) -> str => input.value.foo.clone() })
+    r.on(MethodFilter.POST, "/value", { (_: Json<std.json.Value>) -> () => () })
+    r.on(MethodFilter.POST, "/foo", { (_: Json<JsonTestFoo>) -> () => () })
+    r.on0(MethodFilter.GET, "/out", { => Json { value: JsonTestFoo { a: 1, b: [JsonTestBar { x: 2, y: 3 }] } } })
+}
+
+priv fn json_test_post(target: str, content_type: str, body: str) -> Response needs { std.sys.Net } {
+    let req = Request.new(.Post, target).with_body(body)
+    if !content_type.is_empty() { req = req.with_header("content-type", content_type) }
+    oneshot(move req, { mut r => json_test_app(mut r) }) ?? Response.new(.InternalServerError)
+}
+
+test "json: deserialize body" {
+    provide { std.sys.Net.Live } {
+        let res = json_test_post("/", "application/json", r#"{"foo":"bar"}"#)
+        assert res.status == .Ok
+        assert res.text() == "bar"
+    }
+}
+
+test "json: requires a json content type" {
+    provide { std.sys.Net.Live } {
+        let res = json_test_post("/", "", r#"{ "foo": "bar" }"#)
+        assert res.status == .UnsupportedMediaType
+        assert res.text() == "Expected request with `Content-Type: application/json`"
+    }
+}
+
+test "json: content types" {
+    provide { std.sys.Net.Live } {
+        for ct in ["application/json", "application/json; charset=utf-8", "application/json;charset=utf-8",
+                   "application/cloudevents+json", "Application/JSON", " application/json ; q=1"] {
+            assert json_test_post("/value", ct, "{}").status == .Ok
+        }
+        for ct in ["text/json", "application/jsonx", "application/+json", "application/", "json", "application/json garbage"] {
+            assert json_test_post("/value", ct, "{}").status == .UnsupportedMediaType
+        }
+    }
+}
+
+test "json: invalid syntax" {
+    provide { std.sys.Net.Live } {
+        let res = json_test_post("/value", "application/json", "{")
+        assert res.status == .BadRequest
+        assert res.text() == "Failed to parse the request body as JSON: EOF while parsing a value at line 1 column 2"
+    }
+}
+
+test "json: trailing characters after valid json" {
+    provide { std.sys.Net.Live } {
+        let res = json_test_post("/", "application/json", r#"{ "foo": "bar" } baz "#)
+        assert res.status == .BadRequest
+        assert res.text() == "Failed to parse the request body as JSON: trailing characters at line 1 column 18"
+    }
+}
+
+test "json: invalid data names the path" {
+    provide { std.sys.Net.Live } {
+        let res = json_test_post("/foo", "application/json", "{\"a\": 1, \"b\": [{\"x\": 2}]}")
+        assert res.status == .UnprocessableEntity
+        assert res.text() == "Failed to deserialize the JSON body into the target type: b[0]: missing field `y` at line 1 column 23"
+        let res = json_test_post("/foo", "application/json", "{\"a\": 1,\n \"b\": [{\"x\": 1, \"y\": 1}, {\"x\": \"q\", \"y\": 1}]}")
+        assert res.status == .UnprocessableEntity
+        assert res.text() == "Failed to deserialize the JSON body into the target type: b[1].x: invalid type: string, expected i32 at line 2 column 32"
+        let res = json_test_post("/foo", "application/json", "[1]")
+        assert res.text() == "Failed to deserialize the JSON body into the target type: invalid type: sequence, expected JsonTestFoo at line 1 column 1"
+    }
+}
+
+test "json: the first error in the text decides" {
+    provide { std.sys.Net.Live } {
+        // A wrong type before broken text is a data error, as serde reports it.
+        assert json_test_post("/foo", "application/json", "{\"a\": \"x\", oops").status == .UnprocessableEntity
+        // A well-formed token in the wrong place is a syntax error.
+        assert json_test_post("/foo", "application/json", "{\"a\": 1 \"b\": []}").status == .BadRequest
+        assert json_test_post("/foo", "application/json", "{\"a\": 1, \"b\": []} 5").status == .BadRequest
+    }
+}
+
+test "json: response" {
+    provide { std.sys.Net.Live } {
+        let res = oneshot(Request.new(.Get, "/out"), { mut r => json_test_app(mut r) })?
+        assert res.headers.get("content-type") == .Some("application/json")
+        assert res.text() == r#"{"a":1,"b":[{"x":2,"y":3}]}"#
+    }
+}
+
+test "json: from_bytes" {
+    let j = Json.from_bytes<Vec<i32>>(b" [1, 2] ")?
+    assert j.value == [1, 2]
+    assert (try Json.from_bytes<Vec<i32>>(b"[1, \"2\"]")) is .Err(Rejection { kind: .JsonData, .. })
+}

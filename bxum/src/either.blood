@@ -1,0 +1,79 @@
+/// One of several extractors or responses (axum-extra's `Either`).
+///
+/// As an extractor, each is tried in order and the first that takes the request wins; the last
+/// one's rejection is the answer when none does. A body an earlier one took is put back for the
+/// next: while a choice before the last one runs, a copy of a non-empty body is kept. As a
+/// response, it answers with the one it holds.
+namespace bxum
+
+/// The first of two extractors that takes the request, or one of two responses.
+@derive(Eq, Show)
+pub enum Either<A, B> { E1 { value: A }, E2 { value: B } }
+
+/// [[Either]] of three.
+@derive(Eq, Show)
+pub enum Either3<A, B, C> { E1 { value: A }, E2 { value: B }, E3 { value: C } }
+
+/// [[Either]] of four.
+@derive(Eq, Show)
+pub enum Either4<A, B, C, D> { E1 { value: A }, E2 { value: B }, E3 { value: C }, E4 { value: D } }
+
+/// Reads `T` for an `Either`, or gives the body back for the next choice when `T` turns the
+/// request away.
+priv fn try_choice<T: FromRequest>(mut req: Request) -> Option<T> {
+    let kept: Option<Vec<u8>> = match req.body { .Ready { bytes } => if bytes.is_empty() { .None } else { .Some(bytes.clone()) }, _ => .None }
+    match try T.from_request(mut req) {
+        .Ok(v) => .Some(v),
+        .Err(_) => {
+            if move kept is .Some(bytes) { req.body = .Ready { bytes } }
+            .None
+        },
+    }
+}
+
+impl<A: FromRequest, B: FromRequest> FromRequest for Either<A, B> {
+    fn from_request(mut req: Request) -> Either<A, B> fails { Rejection } {
+        if try_choice<A>(mut req) is .Some(v) { return .E1(v) }
+        .E2(B.from_request(mut req)?)
+    }
+}
+
+impl<A: FromRequest, B: FromRequest, C: FromRequest> FromRequest for Either3<A, B, C> {
+    fn from_request(mut req: Request) -> Either3<A, B, C> fails { Rejection } {
+        if try_choice<A>(mut req) is .Some(v) { return .E1(v) }
+        if try_choice<B>(mut req) is .Some(v) { return .E2(v) }
+        .E3(C.from_request(mut req)?)
+    }
+}
+
+impl<A: FromRequest, B: FromRequest, C: FromRequest, D: FromRequest> FromRequest for Either4<A, B, C, D> {
+    fn from_request(mut req: Request) -> Either4<A, B, C, D> fails { Rejection } {
+        if try_choice<A>(mut req) is .Some(v) { return .E1(v) }
+        if try_choice<B>(mut req) is .Some(v) { return .E2(v) }
+        if try_choice<C>(mut req) is .Some(v) { return .E3(v) }
+        .E4(D.from_request(mut req)?)
+    }
+}
+
+impl<A: IntoResponse, B: IntoResponse> IntoResponse for Either<A, B> {
+    fn into_response(move x: Either<A, B>) -> Response {
+        match move x { .E1(v) => v.into_response(), .E2(v) => v.into_response() }
+    }
+}
+
+impl<A: IntoResponse, B: IntoResponse, C: IntoResponse> IntoResponse for Either3<A, B, C> {
+    fn into_response(move x: Either3<A, B, C>) -> Response {
+        match move x { .E1(v) => v.into_response(), .E2(v) => v.into_response(), .E3(v) => v.into_response() }
+    }
+}
+
+impl<A: IntoResponse, B: IntoResponse, C: IntoResponse, D: IntoResponse> IntoResponse for Either4<A, B, C, D> {
+    fn into_response(move x: Either4<A, B, C, D>) -> Response {
+        match move x {
+            .E1(v) => v.into_response(),
+            .E2(v) => v.into_response(),
+            .E3(v) => v.into_response(),
+            .E4(v) => v.into_response(),
+        }
+    }
+}

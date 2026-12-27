@@ -1,0 +1,243 @@
+namespace bxum
+
+// Ports of axum/src/routing/tests/nest.rs, of the uri tests in merge.rs, and of the table in
+// axum/src/routing/strip_prefix.rs.
+
+/// What a handler sees of its target: the path, the original path, the matched pattern and the
+/// nest prefix.
+priv fn nest_uris(req: Request) -> str {
+    "${req.uri.text()} ${req.original_uri().text()} ${req.matched_path() ?? "-"} ${req.nested_path() ?? "-"}"
+}
+
+priv fn nest_api_routes(mut r: Router) {
+    r.get0("/users", { => "users#index" })
+    r.post0("/users", { => "users#create" })
+    r.get("/users/{id}", { (req: Request) -> str => "users#show (${routing_params(req)})" })
+    r.get("/games/{id}", { (req: Request) -> str => "games#show (${routing_params(req)})" })
+}
+
+priv fn nest_apps(mut r: Router) {
+    r.get0("/", { => "hi" })
+    r.nest("/{version}/api", nest_api_routes)
+}
+
+test "nesting apps; the prefix's captures come first" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", nest_apps) == "200 hi"
+        assert routing_ask(.Get, "/v0/api/users", nest_apps) == "200 users#index"
+        assert routing_ask(.Get, "/v0/api/users/123", nest_apps) == "200 users#show (version=v0 id=123)"
+        assert routing_ask(.Get, "/v0/api/games/123", nest_apps) == "200 games#show (version=v0 id=123)"
+        assert routing_ask(.Delete, "/v0/api/users", nest_apps) == "405  allow=GET,HEAD,POST"
+    }
+}
+
+test "wrong method in a nested router" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.nest("/foo", { mut r => r.get0("/", { => () }) }) }
+        assert routing_ask(.Get, "/foo", { mut r => app(mut r) }) == "200 "
+        assert routing_ask(.Post, "/foo", { mut r => app(mut r) }) == "405  allow=GET,HEAD"
+        assert routing_ask(.Patch, "/foo/bar", { mut r => app(mut r) }) == "404 "
+    }
+}
+
+test "bad nest prefixes are refused" {
+    for prefix in ["/", "", "x", "/x/", "/one/{*rest}"] {
+        assert routing_error({ mut r => r.nest(prefix, { mut r => r.get0("/foo", { => () }) }) }) is .Some(.BadPattern { .. })
+    }
+    assert routing_error({ mut r => r.nest("/x", { mut _r => () }) }) is .None
+}
+
+priv fn nest_deep_app(mut r: Router) {
+    r.nest("/foo", { mut r =>
+        r.nest("/bar", { mut r =>
+            r.get("/baz", nest_uris)
+            r.get("/qux", { (req: Request) -> str => req.uri.path.clone() })
+        })
+    })
+}
+
+test "nested handlers see the stripped uri, and the original" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/foo/bar/baz?x=1", nest_deep_app) == "200 /baz?x=1 /foo/bar/baz?x=1 /foo/bar/baz /foo/bar"
+        assert routing_ask(.Get, "/foo/bar/qux", nest_deep_app) == "200 /qux"
+    }
+}
+
+priv fn nest_multiple_app(mut r: Router) {
+    r.nest("/api", { mut r =>
+        r.get0("/users", { => "users" })
+        r.get0("/teams", { => "teams" })
+    })
+    r.get0("/", { => "root" })
+    r.nest("/one", { mut r => r.get0("/route", { => "one" }) })
+    r.nest("/two", { mut r => r.get0("/route", { => "two" }) })
+}
+
+test "several nests" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/", nest_multiple_app) == "200 root"
+        assert routing_ask(.Get, "/api/users", nest_multiple_app) == "200 users"
+        assert routing_ask(.Get, "/api/teams", nest_multiple_app) == "200 teams"
+        assert routing_ask(.Get, "/one/route", nest_multiple_app) == "200 one"
+        assert routing_ask(.Get, "/two/route", nest_multiple_app) == "200 two"
+    }
+}
+
+priv fn nest_record_uri(mut req: Request, next: (mut Request) -> Response) -> Response {
+    let path = req.uri.path.clone()
+    req.headers.insert("x-middleware-uri", path)
+    next(mut req)
+}
+
+priv fn nest_middleware_uri(req: Request) -> str { (req.headers.get("x-middleware-uri") ?? "-").to_owned() }
+
+priv fn nest_outer_middleware_app(mut r: Router) {
+    r.layer(nest_record_uri, { mut r =>
+        r.get("/", nest_middleware_uri)
+        r.get("/foo", nest_middleware_uri)
+        r.get("/foo/bar", nest_middleware_uri)
+        r.nest("/one", { mut r => r.get("/two", nest_middleware_uri) })
+        r.fallback(nest_middleware_uri)
+    })
+}
+
+test "outer middleware sees the whole uri" {
+    provide { std.sys.Net.Live } {
+        for path in ["/", "/foo", "/foo/bar", "/not-found", "/one/two"] {
+            assert routing_ask(.Get, path, nest_outer_middleware_app) == "200 $path"
+        }
+    }
+}
+
+test "nesting at a capture" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.nest("/{a}", { mut r => r.get("/{b}", routing_params) }) }
+        assert routing_ask(.Get, "/foo/bar", { mut r => app(mut r) }) == "200 a=foo b=bar"
+        let affix: fn(mut Router) -> () = { mut r =>
+            r.nest("/x{a}x", { mut r => r.get("/{b}", routing_params) })
+            r.nest("/xax", { mut _r => () })
+        }
+        assert routing_ask(.Get, "/xax/bar", { mut r => affix(mut r) }) == "200 a=a b=bar"
+    }
+}
+
+priv fn nest_braces_inner(mut r: Router) {
+    r.get("/", { (req: Request) -> str => req.uri.text() })
+    r.get("/users", { (req: Request) -> str => req.uri.text() })
+}
+
+test "nesting at escaped braces" {
+    provide { std.sys.Net.Live } {
+        for (prefix, path) in [("/{{api}}", "/{api}"), ("/{{start}}v{version}x{{end}}", "/{start}v1x{end}"), ("/{{{version}}}", "/{v1}")] {
+            for suffix in ["", "/users"] {
+                let want = if suffix.is_empty() { "/" } else { suffix }
+                assert routing_ask(.Get, "$path$suffix?page=2", { mut r => r.nest(prefix, nest_braces_inner) }) == "200 $want?page=2"
+            }
+        }
+    }
+}
+
+test "nested routes and trailing slashes" {
+    provide { std.sys.Net.Live } {
+        for (route, path) in [("/", "/a"), ("/a", "/a/a"), ("/a/", "/a/a/")] {
+            assert routing_ask(.Get, path, { mut r => r.nest("/a", { mut r => r.get0(route, { => () }) }) }) == "200 "
+        }
+        let root: fn(mut Router) -> () = { mut r => r.nest("/nest", { mut r => r.get0("/", { => "slash" }) }) }
+        assert routing_ask(.Get, "/nest", { mut r => root(mut r) }) == "200 slash"
+        assert routing_ask(.Get, "/nest/", { mut r => root(mut r) }) == "404 "
+        let slash: fn(mut Router) -> () = { mut r => r.nest("/nest", { mut r => r.get0("/x/", { => "x" }) }) }
+        assert routing_ask(.Get, "/nest/x/", { mut r => slash(mut r) }) == "200 x"
+        assert routing_ask(.Get, "/nest/x", { mut r => slash(mut r) }) == "404 "
+    }
+}
+
+test "the root route of a nest sees its prefix" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/nest", { mut r => r.nest("/nest", { mut r => r.get("/", nest_uris) }) }) == "200 / /nest /nest /nest"
+    }
+}
+
+test "a wildcard under a nest" {
+    provide { std.sys.Net.Live } {
+        let app: fn(mut Router) -> () = { mut r => r.nest("/api", { mut r => r.get("/{*rest}", nest_uris) }) }
+        assert routing_ask(.Get, "/api/a/b", { mut r => app(mut r) }) == "200 /a/b /api/a/b /api/{*rest} /api"
+        assert routing_ask(.Get, "/api/", { mut r => app(mut r) }) == "404 "
+        assert routing_ask(.Get, "/api", { mut r => app(mut r) }) == "404 "
+    }
+}
+
+test "colons and asterisks are literal in nest prefixes" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/:foo/foo", { mut r => r.nest("/:foo", { mut r => r.get0("/foo", { => "foo" }) }) }) == "200 foo"
+        assert routing_ask(.Get, "/*foo/foo", { mut r => r.nest("/*foo", { mut r => r.get0("/foo", { => "foo" }) }) }) == "200 foo"
+    }
+}
+
+priv fn nest_missing_routes_app(mut r: Router) {
+    r.get0("/nest/before", { => "before" })
+    r.nest("/nest", { mut r =>
+        r.get0("/mid", { => "nested mid" })
+        r.fallback0({ => "nested fallback" })
+    })
+    r.get0("/nest/after", { => "after" })
+    r.get0("/{x}/{y}", { => "two segments" })
+}
+
+test "routes beside a nest with a fallback" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/nest/before", nest_missing_routes_app) == "200 before"
+        assert routing_ask(.Get, "/nest/after", nest_missing_routes_app) == "200 after"
+        assert routing_ask(.Get, "/nest/mid", nest_missing_routes_app) == "200 nested mid"
+        assert routing_ask(.Get, "/nest/fallback", nest_missing_routes_app) == "200 nested fallback"
+        assert routing_ask(.Get, "/a/b", nest_missing_routes_app) == "200 two segments"
+    }
+}
+
+test "a nested route may not override an outer one" {
+    let outer_first = routing_error({ mut r =>
+        r.get0("/nest/override", { => "outer" })
+        r.nest("/nest", { mut r => r.get0("/override", { => "inner" }) })
+    })
+    assert outer_first == .Some(.Overlap { pattern: "/nest/override", methods: "GET" })
+    let inner_first = routing_error({ mut r =>
+        r.nest("/nest", { mut r => r.get0("/override", { => "inner" }) })
+        r.get0("/nest/override", { => "outer" })
+    })
+    assert inner_first == .Some(.Overlap { pattern: "/nest/override", methods: "GET" })
+}
+
+priv fn nest_all_uris(req: Request) -> str { "${req.uri.path} ${req.original_uri().path}" }
+
+priv fn nest_merged_uris_app(mut r: Router) {
+    r.nest("/foo", { mut r => r.nest("/bar", { mut r => r.get("/baz", nest_all_uris) }) })
+    r.nest("/foo", { mut r => r.get("/bar", nest_all_uris) })
+    r.get("/foo", nest_all_uris)
+    r.nest("/one", { mut r => r.nest("/bar", { mut r => r.get("/baz", nest_all_uris) }) })
+    r.nest("/two", { mut r => r.get("/qux", nest_all_uris) })
+    r.get("/three", nest_all_uris)
+    r.get("/two/foo", nest_all_uris)
+}
+
+test "merged routers and nests see the right uri" {
+    provide { std.sys.Net.Live } {
+        assert routing_ask(.Get, "/foo/bar", nest_merged_uris_app) == "200 /bar /foo/bar"
+        assert routing_ask(.Get, "/foo", nest_merged_uris_app) == "200 /foo /foo"
+        assert routing_ask(.Get, "/foo/bar/baz", nest_merged_uris_app) == "200 /baz /foo/bar/baz"
+        assert routing_ask(.Get, "/one/bar/baz", nest_merged_uris_app) == "200 /baz /one/bar/baz"
+        assert routing_ask(.Get, "/two/qux", nest_merged_uris_app) == "200 /qux /two/qux"
+        assert routing_ask(.Get, "/three", nest_merged_uris_app) == "200 /three /three"
+        assert routing_ask(.Get, "/two/foo", nest_merged_uris_app) == "200 /two/foo /two/foo"
+    }
+}
+
+test "strip_prefix takes off as many segments as the prefix has" {
+    // axum's table, for the paths its prefix matches: the router only strips a matched prefix.
+    for (path, prefix, want) in [
+        ("/a", "/a", "/"), ("/a/", "/a", "/"), ("/a/b", "/a", "/b"), ("/a/b/", "/a/b", "/"),
+        ("/", "/{param}", "/"), ("/a", "/{param}", "/"), ("/a/b", "/{param}", "/b"), ("/b/a", "/{param}", "/a"),
+        ("/a/b", "/a/{param}", "/"), ("/b/a", "/{param}/a", "/"), ("/a/b/c", "/a/{param}/c", "/"),
+        ("/a/", "/{param}", "/"), ("/a/a", "/a", "/a"), ("/a//b", "/a", "//b"), ("", "/a", "/"),
+    ] {
+        assert strip_prefix(path, prefix) == want
+    }
+}
