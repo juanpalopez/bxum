@@ -9,8 +9,8 @@ fn app(mut r: bxum.Router) needs { std.sys.Process } {
     r.get("/items/{i}", { (i: bxum.Path<u64>) -> str => ITEMS[i.value].clone() })
 }
 
-pub fn main() needs { bxum.Peers } fails { bxum.ServeError } {
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        bxum.serve_processes(3, std.sys.SocketAddr.localhost(3000), bxum.ServeConfig {}, { mut r => app(mut r) })?
+        bxum.server.serve_processes(3, std.sys.SocketAddr.localhost(3000), bxum.server.ServeConfig {}, { mut r => app(mut r) })?
     }
 }

@@ -1,0 +1,444 @@
+namespace bxum.server
+
+/// The app the tests below serve. `/hold` streams until `gate` opens.
+priv fn served_app(mut r: bxum.Router, gate: std.sync.Latch) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    r.body_limit(1_000_000) { mut r =>
+        r.receive(bxum.MethodFilter.POST, "/count", { (_u: (), mut body: bxum.BodyStream) -> Result<str, bxum.Rejection> => try count_body(mut body) })
+    }
+    r.receive(bxum.MethodFilter.POST, "/ignore", { (_u: (), mut _body: bxum.BodyStream) -> str => "ignored" })
+    r.stream(
+        bxum.MethodFilter.GET,
+        "/sleep",
+        { (_u: ()) -> bxum.Response => bxum.Response {} },
+        { (_u: (), mut wire: bxum.Wire) -> () =>
+            let _ = wire.write("asleep")
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 3_600_000_000_000 })
+        },
+    )
+    r.get0("/", { => "hello" })
+    r.post("/echo", { (body: str) -> str => body.clone() })
+    r.get0("/big", { => "x".repeat(3_000_000) })
+    r.get("/peer", { (req: bxum.Request) -> str => if req.peer is .Some { "known" } else { "unknown" } })
+    r.get0("/broken", { => bxum.Response.of(std.text.into_bytes("hidden").into_vec(), "").with_header("x-a", "a\r\nb") })
+    r.get("/file", { (q: bxum.RawQuery) -> bxum.Response => bxum.Response { body: .File { path: q.value.clone() ?? "", from: 1, len: 100_000 } } })
+    r.get0("/file/gone", { => bxum.Response { body: .File { path: "no such file", from: 0, len: 8 } } })
+    r.body_limit(10) { mut r => r.post("/small", { (body: str) -> str => body.clone() }) }
+    r.stream(
+        bxum.MethodFilter.GET,
+        "/stream",
+        { (_u: ()) -> bxum.Response => bxum.Response {} },
+        { (_u: (), mut wire: bxum.Wire) -> () =>
+            for i in 0..3 { let _ = wire.write("part $i;") }
+        },
+    )
+    r.stream(
+        bxum.MethodFilter.GET,
+        "/hold",
+        { (_u: ()) -> bxum.Response => bxum.Response {} },
+        { (_u: (), mut wire: bxum.Wire) -> () =>
+            let _ = wire.write("held")
+            gate.wait()
+        },
+    )
+}
+
+/// How many bytes the body has, and in how many pieces it was seen to come at least.
+priv fn count_body(mut body: bxum.BodyStream) -> str needs { std.sys.Net, std.sys.Poll } fails { bxum.Rejection } {
+    let piece = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while body.read(mut piece)? {
+        count += piece.len()
+        piece.clear()
+    }
+    "$count bytes"
+}
+
+test "receive: without a server" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let ask = bxum.Request.new(.Post, "/").with_body("hello")
+        let res = bxum.oneshot(move ask, { mut r => r.receive(bxum.MethodFilter.POST, "/", { (_u: (), mut b: bxum.BodyStream) -> Result<str, bxum.Rejection> => try count_body(mut b) }) })?
+        assert res.text() == "5 bytes"
+        let res = bxum.oneshot(bxum.Request.new(.Post, "/"), { mut r => r.receive(bxum.MethodFilter.POST, "/", { (_u: (), mut b: bxum.BodyStream) -> Result<str, bxum.Rejection> => try count_body(mut b) }) })?
+        assert res.text() == "0 bytes"
+    }
+}
+
+test "receive: bodies from the socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let short = std.time.Duration { ns: 50_000_000 }
+        with_server(ServeConfig { workers: 1, body_timeout: short, stops_on_signals: false }) { port, _gate, _stop => try {
+            assert talk(port, post_text("/count", "Content-Length: 5\r\n\r\nhello"))?.ends_with("||5 bytes")
+            assert talk(port, post_text("/count", "\r\n"))?.ends_with("||0 bytes")
+            assert talk(port, post_text("/count", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2;x\r\nde\r\n0\r\nT: x\r\n\r\n"))?.ends_with("||5 bytes")
+            assert talk(port, post_text("/count", "Content-Length: 900000\r\n\r\n${"x".repeat(900_000)}"))?.ends_with("||900000 bytes")
+            // Past the limit, by either framing.
+            assert talk(port, post_text("/count", "Content-Length: 1000001\r\n\r\nx"))?.starts_with("HTTP/1.1 413 ")
+            assert talk(port, post_text("/count", "Transfer-Encoding: chunked\r\n\r\nf4240\r\n${"x".repeat(1_000_000)}\r\n1\r\nx\r\n0\r\n\r\n"))?.starts_with("HTTP/1.1 413 ")
+            assert talk(port, post_text("/count", "Transfer-Encoding: chunked\r\n\r\nzz\r\n"))?.starts_with("HTTP/1.1 400 ")
+            // Standing still, and breaking off.
+            assert talk(port, post_text("/count", "Content-Length: 5\r\n\r\nhe"))?.starts_with("HTTP/1.1 408 ")
+            throw_at(port, post_text("/count", "Content-Length: 5\r\n\r\nhe"))?
+            // What follows a body that was read is the next request.
+            let next = ask_text("GET / HTTP/1.1")
+            assert talk(port, "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello$next")?.ends_with("||hello")
+            // What follows one that was not read is dropped with it.
+            let ignored = talk(port, "POST /ignore HTTP/1.1\r\nHost: x\r\nContent-Length: 500\r\n\r\n$next")?
+            assert ignored == "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 7|connection: close||ignored"
+            // The client is asked for the body once the handler reads.
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, post_text("/count", "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"))?
+            assert read_to(fd, "||")? == "HTTP/1.1 100 Continue||"
+            std.sys.Net.send(fd, "ok")?
+            assert read_to(fd, "bytes")?.ends_with("||2 bytes")
+            assert !talk(port, post_text("/ignore", "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"))?.contains("100 Continue")
+        } }?
+    }
+}
+
+/// Serves the app while `client` runs with its port, then stops it and waits until it has.
+@inline
+priv fn with_server(config: ServeConfig, client: (u16, std.sync.Latch, Stop) -> Result<(), std.sys.IoError> from {})
+    needs { Serving } fails { ServeError, std.sys.IoError } {
+    let ports = std.sync.Channel.new<u16>(1)
+    let stop = Stop.new()
+    let gate = std.sync.Latch.new(1)
+    let served: Result<(), ServeError> = .Ok(())
+    let asked: Result<(), std.sys.IoError> = .Ok(())
+    scope {
+        let server = fork { try serve_test_app(ports, config, stop, gate) }
+        if (try ports.recv()) is .Ok(port) { asked = client(port, gate, stop) }
+        gate.count_down()
+        stop.now()
+        served = server.join_ok()
+    }
+    stop.release()
+    std.sync.Channel.release(move ports)
+    asked?
+    served?
+}
+
+/// Tells its port on `ports`, then serves until `stop`.
+priv fn serve_test_app(ports: std.sync.Channel<u16>, config: ServeConfig, stop: Stop, gate: std.sync.Latch)
+    needs { Serving } fails { ServeError } {
+    defer ports.close()
+    let l = listen(std.sys.SocketAddr.localhost(0))?
+    match try l.port() {
+        .Ok(port) => { let _ = ports.send(port) },
+        .Err(e) => { l.close(); fail e },
+    }
+    serve_until(move l, config, stop, { mut r => served_app(mut r, gate) })?
+}
+
+priv fn post_text(path: str, rest: str) -> str { "POST $path HTTP/1.1\r\nHost: x\r\nConnection: close\r\n$rest" }
+
+/// A last request: its line, and the fields every one needs.
+priv fn ask_text(line: str) -> str { "$line\r\nHost: x\r\nConnection: close\r\n\r\n" }
+
+priv const TEST_CONFIG: ServeConfig = ServeConfig { workers: 2, stops_on_signals: false }
+
+/// Sends `text` on a new connection and reads until the server closes it.
+priv fn talk(port: u16, text: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, text)?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut got)? > 0 {}
+    undated(got)
+}
+
+priv fn dial(port: u16) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+}
+
+priv fn can_dial(port: u16) -> bool needs { std.sys.Net } {
+    match try dial(port) {
+        .Ok(fd) => { std.sys.Net.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+/// Reads until `end` came.
+priv fn read_to(fd: std.os.Fd, end: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !undated(got).ends_with(end) { if std.sys.Net.recv(fd, mut got)? == 0 { break } }
+    undated(got)
+}
+
+/// What came, without the `date` lines.
+priv fn undated(got: std.bytes.Bytes) -> str {
+    let out = ""
+    for line in std.text.from_utf8_lossy(got.view_of()).split("\r\n") {
+        if line.starts_with("date: ") { continue }
+        if !out.is_empty() { out.push("|") }
+        out.push(line)
+    }
+    out
+}
+
+test "serve: keep-alive and pipelined requests on one connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            let one = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            let many = talk(port, "${one.repeat(200)}GET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?
+            assert many.split("HTTP/1.1 200 OK").len() == 201
+            assert many.ends_with("HTTP/1.1 404 Not Found|content-length: 0|connection: close||")
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            for _ in 0..3 {
+                std.sys.Net.send(fd, one)?
+                assert read_to(fd, "hello")? == "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5||hello"
+            }
+        } }?
+    }
+}
+
+test "serve: bodies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            assert talk(port, post_text("/echo", "Content-Length: 3\r\n\r\nabc"))?.ends_with("||abc")
+            assert talk(port, post_text("/echo", "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"))?.ends_with("||abcde")
+            // The body is refused before it is sent, so no 100 comes either.
+            let refused = talk(port, post_text("/small", "Expect: 100-continue\r\nContent-Length: 11\r\n\r\n"))?
+            assert refused.starts_with("HTTP/1.1 413 Payload Too Large|")
+            assert talk(port, post_text("/small", "Transfer-Encoding: chunked\r\n\r\nb\r\nhello world\r\n0\r\n\r\n"))?.starts_with("HTTP/1.1 413 ")
+            assert talk(port, post_text("/echo", "Transfer-Encoding: chunked\r\n\r\nzz\r\n"))?.starts_with("HTTP/1.1 400 ")
+            // A big body that nobody reads does not cut off the answer.
+            assert talk(port, post_text("/small", "Content-Length: 500000\r\n\r\n${"x".repeat(500_000)}"))?.starts_with("HTTP/1.1 413 ")
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, post_text("/echo", "Expect: 100-continue\r\nContent-Length: 2\r\n\r\n"))?
+            assert read_to(fd, "||")? == "HTTP/1.1 100 Continue||"
+            std.sys.Net.send(fd, "ok")?
+            assert read_to(fd, "||ok")?.starts_with("HTTP/1.1 200 OK|")
+        } }?
+    }
+}
+
+test "serve: responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let tmp = std.r#test.TempDir.with_prefix("bxum-serve")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("full")?
+        let short = tmp.join("short")?
+        std.sys.Fs.write(path, std.text.into_bytes("x${"y".repeat(100_000)}").into_vec())?
+        std.sys.Fs.write(short, std.text.into_bytes("xyy").into_vec())?
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            assert talk(port, ask_text("HEAD / HTTP/1.1"))? == "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5|connection: close||"
+            assert talk(port, ask_text("GET /big HTTP/1.1"))?.ends_with("||${"x".repeat(3_000_000)}")
+            let sent = talk(port, ask_text("GET /file?$path HTTP/1.1"))?
+            assert sent.contains("content-length: 100000|")
+            assert sent.ends_with("||${"y".repeat(100_000)}")
+            // The file is shorter than the head said: the connection closes early.
+            assert talk(port, ask_text("GET /file?$short HTTP/1.1"))?.ends_with("||yy")
+            assert talk(port, ask_text("GET /file/gone HTTP/1.1"))?.starts_with("HTTP/1.1 500 ")
+            assert !talk(port, ask_text("GET /broken HTTP/1.1"))?.contains("hidden")
+            assert talk(port, ask_text("GET /peer HTTP/1.1"))?.ends_with("||unknown")
+            assert talk(port, ask_text("OPTIONS * HTTP/1.1"))?.starts_with("HTTP/1.1 404 ")
+            assert talk(port, ask_text("CONNECT a.example:443 HTTP/1.1"))?.starts_with("HTTP/1.1 404 ")
+            assert talk(port, "nonsense\r\n\r\n")? == "HTTP/1.1 400 Bad Request|content-type: text/plain; charset=utf-8|content-length: 22|connection: close||malformed request line"
+            assert talk(port, "GET / HTTP/1.0\r\n\r\n")?.starts_with("HTTP/1.0 200 OK|")
+            assert talk(port, ask_text("GET /stream HTTP/1.1"))? == "HTTP/1.1 200 OK|transfer-encoding: chunked|connection: close||7|part 0;|7|part 1;|7|part 2;|0||"
+            assert talk(port, "GET /stream HTTP/1.0\r\n\r\n")? == "HTTP/1.0 200 OK|connection: close||part 0;part 1;part 2;"
+            // A stream leaves the connection usable.
+            assert talk(port, "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n${ask_text("GET / HTTP/1.1")}")?.ends_with("|0||HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5|connection: close||hello")
+        } }?
+    }
+}
+
+test "serve: idle connections and streams do not keep others waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(ServeConfig { workers: 2, max_workers: 6, stops_on_signals: false }) { port, gate, _stop => try {
+            let held = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move held) { move fd => std.sys.Net.close_quiet(move fd) }
+            for _ in 0..200 { held.push_linear(dial(port)?) }
+            for _ in 0..3 {
+                let fd = dial(port)?
+                let sent = try std.sys.Net.send(fd, "GET /half HTTP/1.1\r\nHo")
+                held.push_linear(move fd)
+                sent?
+            }
+            // Four streams fit; the next is turned away, and plain requests still pass.
+            for _ in 0..4 {
+                let fd = dial(port)?
+                let sent = try std.sys.Net.send(fd, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
+                let got = try read_to(fd, "held|")
+                held.push_linear(move fd)
+                sent?
+                assert got?.ends_with("4|held|")
+            }
+            assert talk(port, "GET /hold HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?.starts_with("HTTP/1.1 503 ")
+            assert talk(port, "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")?.ends_with("||hello")
+            gate.count_down()
+        } }?
+    }
+}
+
+test "serve: slow requests time out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let short = std.time.Duration { ns: 50_000_000 }
+        with_server(ServeConfig { workers: 1, head_timeout: short, body_timeout: short, keep_alive: short, stops_on_signals: false }) { port, _gate, _stop => try {
+            assert talk(port, "GET / HT")?.starts_with("HTTP/1.1 408 ")
+            assert talk(port, "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nab")?.starts_with("HTTP/1.1 408 ")
+            // An idle connection closes without a word.
+            assert talk(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?.ends_with("||hello")
+        } }?
+    }
+}
+
+test "serve: stopping finishes the running request and closes idle connections" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, stop => try {
+            let idle = dial(port)?
+            defer std.sys.Net.close_quiet(move idle)
+            std.sys.Net.send(idle, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+            let _ = read_to(idle, "hello")?
+            let busy = dial(port)?
+            defer std.sys.Net.close_quiet(move busy)
+            std.sys.Net.send(busy, post_text("/echo", "Expect: 100-continue\r\nContent-Length: 4\r\n\r\n"))?
+            // From here on the request is running.
+            assert read_to(busy, "||")? == "HTTP/1.1 100 Continue||"
+            stop.now()
+            assert read_to(idle, "never")? == ""
+            assert !can_dial(port)
+            std.sys.Net.send(busy, "done")?
+            assert read_to(busy, "done")? == "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 4|connection: close||done"
+        } }?
+    }
+}
+
+test "serve: a wrong route is an error, not a server" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let l = listen(std.sys.SocketAddr.localhost(0))?
+        let r = try serve_with(move l, TEST_CONFIG, { mut r => r.get0("no-slash", { => "x" }) })
+        assert r is .Err(.Routes { .. })
+    }
+}
+
+/// Sends `bytes`, ends the writing side, and drops whatever comes back.
+priv fn throw_at(port: u16, bytes: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    // The server may refuse the request and close while it is still being sent.
+    if (try std.sys.Net.send(fd, bytes)) is .Err(_) || (try std.sys.Net.shutdown_write(fd)) is .Err(_) { return }
+    let got = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv(fd, mut got)) is .Ok(n) && n > 0 { got.clear() }
+}
+
+test "serve: mutated requests do not stop the server" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let base: [u8] = "POST /echo?b=c HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nCookie: a=b\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+    let requests: Vec<Vec<u8>> = []
+    for _ in 0..50 {
+        let b = base.to_vec()
+        for _ in 0..rng.below(4) + 1 {
+            let at = rng.below(b.len())
+            match rng.below(3) {
+                0 => { b[at] = rng.below(256).to_u8() },
+                1 => { let _ = b.remove(at) ?? 0 },
+                _ => { b.insert(at, b"\r\n\x00: %9;,"[rng.below(9)]) ?? () },
+            }
+        }
+        requests.push(b)
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            for r in requests { throw_at(port, r)? }
+            assert talk(port, ask_text("GET / HTTP/1.1"))?.ends_with("||hello")
+        } }?
+    }
+}
+
+test "serve: connections past the limit wait for a free place" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(ServeConfig { workers: 1, max_connections: 2, stops_on_signals: false }) { port, _gate, _stop => try {
+            let one = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            let a = dial(port)?
+            defer std.sys.Net.close_quiet(move a)
+            std.sys.Net.send(a, one)?
+            assert read_to(a, "hello")?.ends_with("||hello")
+            let b = dial(port)?
+            defer std.sys.Net.close_quiet(move b)
+            std.sys.Net.send(b, one)?
+            assert read_to(b, "hello")?.ends_with("||hello")
+            // Only the kernel accepts the third, until the server closes the second.
+            let c = dial(port)?
+            defer std.sys.Net.close_quiet(move c)
+            std.sys.Net.send(c, one)?
+            std.sys.Net.send(a, one)?
+            assert read_to(a, "hello")?.ends_with("||hello")
+            assert std.sys.Net.readable(c)? == 0
+            std.sys.Net.send(b, ask_text("GET / HTTP/1.1"))?
+            assert read_to(c, "hello")?.ends_with("||hello")
+        } }?
+    }
+}
+
+test "serve: peers that read nothing are dropped" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(ServeConfig { workers: 1, max_connections: 2, write_timeout: std.time.Duration { ns: 50_000_000 }, stops_on_signals: false }) { port, _gate, _stop => try {
+            let flood = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n".repeat(8)
+            let a = dial(port)?
+            defer std.sys.Net.close_quiet(move a)
+            std.sys.Net.send(a, flood)?
+            // Others get their answer meanwhile, from the only worker.
+            assert talk(port, ask_text("GET / HTTP/1.1"))?.ends_with("||hello")
+            let b = dial(port)?
+            defer std.sys.Net.close_quiet(move b)
+            std.sys.Net.send(b, flood)?
+            // Both places are taken, so this one is served once a peer was dropped.
+            assert talk(port, ask_text("GET / HTTP/1.1"))?.ends_with("||hello")
+        } }?
+    }
+}
+
+test "serve: the drain ends handlers that wait for ever" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(ServeConfig { workers: 2, drain_timeout: std.time.Duration { ns: 50_000_000 }, stops_on_signals: false }) { port, _gate, stop => try {
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "GET /sleep HTTP/1.1\r\nHost: x\r\n\r\n")?
+            assert read_to(fd, "asleep|")?.ends_with("6|asleep|")
+            stop.now()
+            // The handler would sleep for an hour.
+            assert read_to(fd, "0||")?.ends_with("0||")
+        } }?
+    }
+}
+
+test "serve: a Unix socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        let tmp = std.r#test.TempDir.with_prefix("bxum-unix")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("s")?
+        assert visit_unix(path)?.ends_with("||hello")
+    }
+}
+
+/// What a server on a Unix socket at `path` answers.
+@inline
+priv fn visit_unix(path: str) -> str needs { Serving, std.sys.Unix } fails { ServeError, std.sys.IoError } {
+    let l = listen_unix(path)?
+    let gate = std.sync.Latch.new(0)
+    let stop = Stop.new()
+    let served: Result<(), ServeError> = .Ok(())
+    let got: Result<str, std.sys.IoError> = .Ok("")
+    scope {
+        let client = fork { try ask_unix(path, stop) }
+        served = try serve_until(move l, TEST_CONFIG, stop, { mut r => served_app(mut r, gate) })
+        got = client.join_ok()
+    }
+    stop.release()
+    served?
+    got?
+}
+
+priv fn ask_unix(path: str, stop: Stop) -> str needs { std.sys.Net, std.sys.Unix } fails { std.sys.IoError } {
+    defer stop.now()
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, ask_text("GET / HTTP/1.1"))?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut got)? > 0 {}
+    undated(got)
+}

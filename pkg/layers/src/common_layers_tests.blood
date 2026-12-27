@@ -1,0 +1,101 @@
+namespace bxum.layers
+
+priv fn layers_tag(tag: str, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response {
+    let res = next(mut req)
+    res.headers.append("x-tag", tag)
+    res
+}
+
+test "around hands its options to the middleware" {
+    provide { std.sys.Net.Live } {
+        let tag = "hello"
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r =>
+            r.layer_with(tag, layers_tag, { mut r => r.on0(bxum.MethodFilter.GET, "/", { => "x" }) })
+        })?
+        assert res.headers.get("x-tag") == .Some("hello")
+        assert res.text() == "x"
+    }
+}
+
+priv fn headers_app(mut r: bxum.Router) {
+    set_response_header(mut r, SetHeader { name: "X-Frame-Options", value: "DENY" }, { mut r =>
+        set_response_header(mut r, SetHeader { name: "x-a", value: "layer", mode: .Append }, { mut r =>
+            set_response_header(mut r, SetHeader { name: "cache-control", value: "no-store", mode: .IfNotPresent }, { mut r =>
+                r.on0(bxum.MethodFilter.GET, "/own", { =>
+                    bxum.Response.new(.Ok).with_header("x-frame-options", "SAMEORIGIN").with_header("x-a", "own").with_header("cache-control", "max-age=60")
+                })
+                r.on0(bxum.MethodFilter.GET, "/bare", { => "bare" })
+            })
+        })
+    })
+}
+
+test "set response header overrides, appends or fills in" {
+    provide { std.sys.Net.Live } {
+        let own = bxum.oneshot(bxum.Request.new(.Get, "/own"), { mut r => headers_app(mut r) })?
+        assert own.headers.get_all("x-frame-options") == ["DENY"]
+        assert own.headers.get_all("x-a") == ["own", "layer"]
+        assert own.headers.get_all("cache-control") == ["max-age=60"]
+        let bare = bxum.oneshot(bxum.Request.new(.Get, "/bare"), { mut r => headers_app(mut r) })?
+        assert bare.headers.get_all("x-frame-options") == ["DENY"]
+        assert bare.headers.get_all("x-a") == ["layer"]
+        assert bare.headers.get_all("cache-control") == ["no-store"]
+    }
+}
+
+priv fn auth_app(mut r: bxum.Router) {
+    validate_bearer(mut r, "s3cret", { mut r => r.on0(bxum.MethodFilter.GET, "/api", { => "api" }) })
+    basic_auth(mut r, BasicAuth { username: "ada", password: "pa:ss" }, { mut r => r.on0(bxum.MethodFilter.GET, "/admin", { => "admin" }) })
+}
+
+priv fn auth_ask(path: str, authorization: str) -> bxum.Response needs { std.sys.Net } fails { bxum.RouteError } {
+    let req = bxum.Request.new(.Get, path)
+    if !authorization.is_empty() { req = req.with_header("authorization", authorization) }
+    bxum.oneshot(move req, { mut r => auth_app(mut r) })?
+}
+
+test "bearer and basic authorization" {
+    provide { std.sys.Net.Live } {
+        assert auth_ask("/api", "Bearer s3cret")?.text() == "api"
+        for bad in ["", "Bearer s3cre", "Bearer s3cret ", "bearer s3cret", "Basic s3cret"] {
+            let res = auth_ask("/api", bad)?
+            assert res.status == .Unauthorized
+            assert res.headers.get("www-authenticate") is .None
+        }
+        assert auth_ask("/admin", "Basic ${std.enc.base64_str("ada:pa:ss", .Standard)}")?.text() == "admin"
+        let wrong = auth_ask("/admin", "Basic ${std.enc.base64_str("ada:pa:sS", .Standard)}")?
+        assert wrong.status == .Unauthorized
+        assert wrong.headers.get("www-authenticate") == .Some("Basic")
+        assert auth_ask("/admin", "")?.status == .Unauthorized
+    }
+}
+
+priv fn limit_app(mut r: bxum.Router, limiter: RateLimiter) needs { std.sys.Clock } {
+    rate_limit(mut r, limiter, { mut r => r.on0(bxum.MethodFilter.GET, "/", { => "ok" }) })
+}
+
+priv fn limit_ask(limiter: RateLimiter, ip: u32) -> str needs { std.sys.Net, std.sys.Clock } fails { bxum.RouteError } {
+    let req = bxum.Request.new(.Get, "/")
+    req.peer = .Some(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: ip }, port: 4000 + (ip & 0xff).to_u16() })
+    let res = bxum.oneshot(move req, { mut r => limit_app(mut r, limiter) })?
+    "${res.status.as_u16()} ${res.headers.get("retry-after") ?? "-"}"
+}
+
+test "rate limit by peer address with a token bucket" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Test } {
+        let limiter = RateLimiter.new(RateLimit { burst: 2, refill_ms: 1500, max_peers: 2 })?
+        defer RateLimiter.close(move limiter)
+        assert limit_ask(limiter, 0x0a00_0001)? == "200 -"
+        assert limit_ask(limiter, 0x0a00_0001)? == "200 -"
+        assert limit_ask(limiter, 0x0a00_0001)? == "429 2"
+        assert limit_ask(limiter, 0x0a00_0002)? == "200 -"
+        // Both tracked addresses have used credit, so a third is turned away.
+        assert limit_ask(limiter, 0x0a00_0003)? == "429 2"
+        std.sys.Clock.Test.advance(std.time.millis(1500))
+        assert limit_ask(limiter, 0x0a00_0001)? == "200 -"
+        assert limit_ask(limiter, 0x0a00_0001)? == "429 2"
+        std.sys.Clock.Test.advance(std.time.millis(3000))
+        // Full again: their buckets make room for a new address.
+        assert limit_ask(limiter, 0x0a00_0003)? == "200 -"
+    }
+}

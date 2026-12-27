@@ -1,0 +1,126 @@
+/// HTTP dates (RFC 9110 section 5.6.7).
+namespace bxum
+
+priv const HTTP_DATE_MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const HTTP_DATE_DAYS: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const HTTP_DATE_LONG_DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+/// `ts` as an IMF-fixdate, the form HTTP sends: `Sun, 06 Nov 1994 08:49:37 GMT`. Fractions of a
+/// second are dropped.
+pub fn format_http_date(ts: std.time.Timestamp) -> str {
+    std.time.format_civil(std.time.utc(ts), "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+/// Reads an HTTP date in any of the three forms RFC 9110 has recipients accept:
+/// `Sun, 06 Nov 1994 08:49:37 GMT`, `Sunday, 06-Nov-94 08:49:37 GMT` and `Sun Nov  6 08:49:37 1994`.
+/// A two-digit year is 1970 to 2069. The weekday must be a weekday's name, but is not checked
+/// against the date.
+pub fn parse_http_date(text: str) -> std.time.Timestamp fails { std.Malformed } {
+    let s: [u8] = text
+    let comma = std.bytes.find_byte(s, 0, s.len(), ',')
+    if comma == 3 {
+        // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+        if s.len() != 29 || !is_short_day(s[0..3]) { fail std.Malformed { at: 0 } }
+        expect_byte(s, 4, ' ')?
+        let day = digits(s, 5, 2)?
+        expect_byte(s, 7, ' ')?
+        let month = month_number(s, 8)?
+        expect_byte(s, 11, ' ')?
+        let year = digits(s, 12, 4)?
+        expect_byte(s, 16, ' ')?
+        let at = clock_time(s, 17)?
+        if !std.bytes.eq(s[25..], " GMT") { fail std.Malformed { at: 25 } }
+        return http_timestamp(year, month, day, at)?
+    }
+    if comma < s.len() {
+        // RFC 850: `Sunday, 06-Nov-94 08:49:37 GMT`
+        if !is_long_day(s[0..comma]) { fail std.Malformed { at: 0 } }
+        let p = comma + 1
+        if s.len() != p + 23 { fail std.Malformed { at: p } }
+        expect_byte(s, p, ' ')?
+        let day = digits(s, p + 1, 2)?
+        expect_byte(s, p + 3, '-')?
+        let month = month_number(s, p + 4)?
+        expect_byte(s, p + 7, '-')?
+        let yy = digits(s, p + 8, 2)?
+        let year = if yy < 70 { 2000 + yy } else { 1900 + yy }
+        expect_byte(s, p + 10, ' ')?
+        let at = clock_time(s, p + 11)?
+        if !std.bytes.eq(s[p + 19..], " GMT") { fail std.Malformed { at: p + 19 } }
+        return http_timestamp(year, month, day, at)?
+    }
+    // asctime: `Sun Nov  6 08:49:37 1994`
+    if s.len() != 24 || !is_short_day(s[0..3]) { fail std.Malformed { at: 0 } }
+    expect_byte(s, 3, ' ')?
+    let month = month_number(s, 4)?
+    expect_byte(s, 7, ' ')?
+    let day = if s[8] == ' ' { digits(s, 9, 1)? } else { digits(s, 8, 2)? }
+    expect_byte(s, 10, ' ')?
+    let at = clock_time(s, 11)?
+    expect_byte(s, 19, ' ')?
+    let year = digits(s, 20, 4)?
+    http_timestamp(year, month, day, at)?
+}
+
+/// An HTTP date as whole seconds since the Unix epoch, which is all such a date can say.
+pub fn http_date_secs(text: str) -> Option<i64> {
+    match try parse_http_date(std.text.trim_view(text)) {
+        .Ok(t) => .Some(std.i64.div_floor(t.ns, 1_000_000_000)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn is_short_day(name: [u8]) -> bool {
+    for d in HTTP_DATE_DAYS { if std.bytes.eq(name, d) { return true } }
+    false
+}
+
+priv fn is_long_day(name: [u8]) -> bool {
+    for d in HTTP_DATE_LONG_DAYS { if std.bytes.eq(name, d) { return true } }
+    false
+}
+
+priv fn expect_byte(s: [u8], at: u64, b: u8) fails { std.Malformed } {
+    if at >= s.len() || s[at] != b { fail std.Malformed { at } }
+}
+
+/// `count` decimal digits at `at`.
+priv fn digits(s: [u8], at: u64, count: u64) -> u64 fails { std.Malformed } {
+    if at + count > s.len() { fail std.Malformed { at } }
+    let n: u64 = 0
+    for i in at..at + count {
+        let b = s[i]
+        if b < '0' || b > '9' { fail std.Malformed { at: i } }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n
+}
+
+/// The month whose three-letter name is at `at`, from 1.
+priv fn month_number(s: [u8], at: u64) -> u64 fails { std.Malformed } {
+    if at + 3 <= s.len() {
+        for i in 0..12 { if std.bytes.eq(s[at..at + 3], HTTP_DATE_MONTHS[i]) { return i + 1 } }
+    }
+    fail std.Malformed { at }
+}
+
+/// `08:49:37` at `at`, as seconds into the day.
+priv fn clock_time(s: [u8], at: u64) -> u64 fails { std.Malformed } {
+    let h = digits(s, at, 2)?
+    expect_byte(s, at + 2, ':')?
+    let m = digits(s, at + 3, 2)?
+    expect_byte(s, at + 5, ':')?
+    let sec = digits(s, at + 6, 2)?
+    // RFC 9110 allows a leap second, 60; it is read as the next second.
+    if h > 23 || m > 59 || sec > 60 { fail std.Malformed { at } }
+    h * 3600 + m * 60 + sec
+}
+
+priv fn http_timestamp(year: u64, month: u64, day: u64, seconds: u64) -> std.time.Timestamp fails { std.Malformed } {
+    let .Some(mo) = std.time.Month.check(month.to_u8()) else { fail std.Malformed { at: 0 } }
+    let .Some(d) = std.time.Day.check(day.to_u8()) else { fail std.Malformed { at: 0 } }
+    let date = std.time.date(year.to_i32(), mo, d)?
+    let secs = std.time.days_from_civil(date) * 86_400 + seconds.to_i64()
+    let ns = std.i64.checked_mul(secs, 1_000_000_000) ?? fail std.Malformed { at: 0 }
+    std.time.Timestamp { ns }
+}

@@ -1,0 +1,93 @@
+namespace bxum.layers
+
+@derive(Eq, Show)
+priv struct TraceRecord {
+    level: std.log.Level,
+    target: str,
+    msg: str,
+    ctx: Option<std.log.SpanContext>,
+    fields: Vec<(str, str)>,
+}
+
+priv layer TraceCapture(st: std.sync.Shared<std.sync.Mutex<Vec<TraceRecord>>>): std.Log {
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let kept: Vec<(str, str)> = []
+        for f in fields {
+            match f {
+                .Str(k, v) => kept.push((k.to_owned(), v.to_owned())),
+                .Uint(k, v) => kept.push((k.to_owned(), "$v")),
+                .Int(k, v) => kept.push((k.to_owned(), "$v")),
+                .Float(k, _) => kept.push((k.to_owned(), "float")),
+                .Bool(k, v) => kept.push((k.to_owned(), "$v")),
+            }
+        }
+        let record = TraceRecord { level, target: target.clone(), msg: msg.clone(), ctx, fields: kept }
+        std.sync.Shared.with_mutex<Vec<TraceRecord>, ()>(st, { mut all => all.push(record.clone()) })
+    }
+    fn begin_span(_l: std.log.Level, _t: str, _p: Option<std.log.SpanContext>, _n: str, _f: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _s: std.log.SpanStatus, _f: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+priv fn trace_app(mut r: bxum.Router) needs { std.Log, std.sys.Clock } {
+    sensitive_headers(mut r, ["Authorization", "set-cookie"], { mut r =>
+        trace_http(mut r, TraceOptions { log_headers: true }, { mut r =>
+            r.on0(bxum.MethodFilter.GET, "/users/{id}", { => bxum.Response.new(.Ok).with_header("set-cookie", "s=1").with_header("x-out", "o") })
+            r.on0(bxum.MethodFilter.GET, "/boom", { => bxum.StatusCode.InternalServerError })
+        })
+    })
+}
+
+priv fn trace_field(r: TraceRecord, key: str) -> str {
+    for (k, v) in r.fields { if k == key { return v.clone() } }
+    "-"
+}
+
+test "one record per request with method, path, status, latency and trace" {
+    let st = std.sync.Shared.new_mutex<Vec<TraceRecord>>([])
+    defer std.sync.Shared.release_mutex<Vec<TraceRecord>>(move st)
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, TraceCapture(st) } {
+        let parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+        let req = bxum.Request.new(.Get, "/users/7?x=1")
+            .with_header("traceparent", parent)
+            .with_header("authorization", "Bearer secret")
+            .with_header("x-in", "i")
+        let _ = bxum.oneshot(req, { mut r => trace_app(mut r) })?
+        let _ = bxum.oneshot(bxum.Request.new(.Get, "/boom"), { mut r => trace_app(mut r) })?
+        let _ = bxum.oneshot(bxum.Request.new(.Post, "/nowhere"), { mut r => trace_app(mut r) })?
+    }
+    let records = std.sync.Shared.with_mutex<Vec<TraceRecord>, Vec<TraceRecord>>(st, { mut all => all.clone() })
+    assert records.len() == 3
+    let ok = records[0]
+    assert ok.level == .Info && ok.target == "bxum.request" && ok.msg == "request"
+    assert trace_field(ok, "method") == "GET"
+    assert trace_field(ok, "uri") == "/users/7"
+    assert trace_field(ok, "matched_path") == "/users/{id}"
+    assert trace_field(ok, "status") == "200"
+    assert trace_field(ok, "latency_us") == "0"
+    assert trace_field(ok, "request.x-in") == "i"
+    assert trace_field(ok, "response.x-out") == "o"
+    assert trace_field(ok, "request.authorization") == "-"
+    assert trace_field(ok, "response.set-cookie") == "-"
+    assert ok.ctx is .Some(_)
+    let ctx = ok.ctx ?? return
+    assert ctx.trace_id.to_hex() == "4bf92f3577b34da6a3ce929d0e0e4736"
+    assert ctx.span_id.to_hex() == "00f067aa0ba902b7"
+    assert ctx.is_sampled()
+    assert records[1].level == .Error && trace_field(records[1], "status") == "500"
+    assert records[1].ctx is .None
+    assert records[2].level == .Warn && trace_field(records[2], "status") == "404"
+    assert trace_field(records[2], "matched_path") == "-"
+}
+
+test "a malformed traceparent is ignored" {
+    let st = std.sync.Shared.new_mutex<Vec<TraceRecord>>([])
+    defer std.sync.Shared.release_mutex<Vec<TraceRecord>>(move st)
+    provide { std.sys.Net.Live, std.sys.Clock.Fixed, TraceCapture(st) } {
+        let req = bxum.Request.new(.Get, "/users/1").with_header("traceparent", "00-00000000000000000000000000000000-00f067aa0ba902b7-01")
+        let _ = bxum.oneshot(req, { mut r => trace_app(mut r) })?
+    }
+    let records = std.sync.Shared.with_mutex<Vec<TraceRecord>, Vec<TraceRecord>>(st, { mut all => all.clone() })
+    assert records.len() == 1
+    assert records[0].ctx is .None
+}

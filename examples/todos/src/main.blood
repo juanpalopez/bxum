@@ -87,10 +87,10 @@ pub fn app(mut r: bxum.Router, store: std.sync.Mutex<Store>) {
     }
 }
 
-pub fn main() needs { bxum.Peers } fails { bxum.ServeError } {
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError } {
     let store = std.sync.Mutex.new(Store {})
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let done = try bxum.serve(3000, { mut r => app(mut r, store) })
+        let done = try bxum.server.serve(3000, { mut r => app(mut r, store) })
         let _ = std.sync.Mutex.into_inner(move store)
         done?
     }

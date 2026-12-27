@@ -1,0 +1,14 @@
+/// The peer address of a connection, from C's `getpeername`. A package of its own, so that only the
+/// apps that want it have to allow C.
+namespace bxum.peers
+
+/// Gives [[bxum.ConnectInfo]] and the rate limiter the address of each TCP peer:
+/// `provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, bxum.peers.Libc } { .. }`.
+pub layer Libc: bxum.server.Peers needs { std.os.Libc } {
+    fn of(fd: std.os.Fd) -> Option<std.sys.SocketAddr> {
+        let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        if (try std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut len)) is .Err(_) { return .None }
+        (try std.os.sockaddr_decode(addr, len.len)).ok()
+    }
+}

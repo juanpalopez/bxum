@@ -1,0 +1,26 @@
+namespace bxum
+
+/// A chunked body fed `step` bytes at a time: its data and how many bytes of `text` were not part
+/// of it.
+priv fn chunks_of(text: [u8], step: u64, limit: u64) -> (str, u64) fails { BodyError } {
+    let d = ChunkDecoder {}
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() && !d.is_done() { at += d.feed(text[at..std.num.min(at + step, text.len())], mut out, limit)? }
+    if !d.is_done() { fail .Malformed }
+    (std.text.from_utf8_lossy(out.view_of()), text.len() - at)
+}
+
+test "chunks: every split gives the same body" {
+    let body = "5;name=\"v\"\r\nhello\r\nA\r\n, world!!!\r\n0\r\nX-Trailer: dropped\r\n\r\nGET /"
+    for step in [1u64, 2, 3, 7, 1000] {
+        assert chunks_of(body, step, 15)? == ("hello, world!!!", 5)
+        assert (try chunks_of(body, step, 14)) == .Err(BodyError.TooLarge)
+        for bad in ["", "\r\n", "5\nhello\r\n0\r\n\r\n", "5\r\nhelloX0\r\n\r\n", "5\r\nhello\r\n", "-1\r\n\r\n", "0x5\r\nhello\r\n0\r\n\r\n", "11111111111111111\r\n", "5 5\r\nhello\r\n0\r\n\r\n", "5 \r\nhello\r\n0\r\n\r\n", "0\r\nX: \u{0}\r\n\r\n"] {
+            assert (try chunks_of(bad, step, 100)) == .Err(BodyError.Malformed)
+        }
+    }
+    // A size near 2^64 is over any limit, without overflow.
+    assert (try chunks_of("1\r\na\r\nffffffffffffffff\r\n", 1, 100)) == .Err(BodyError.TooLarge)
+    assert (try chunks_of("1;${"a".repeat(20_000)}\r\na\r\n0\r\n\r\n", 1000, 100)) == .Err(BodyError.Malformed)
+}

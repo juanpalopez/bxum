@@ -1,0 +1,121 @@
+/// Extractors for what the request says about itself: its head, where it was routed, the peer,
+/// the host and the extensions a middleware left.
+namespace bxum
+
+/// The target as the client sent it, before [[Router.nest]] took prefixes off.
+pub struct OriginalUri { pub value: Uri }
+
+impl FromRequest for OriginalUri {
+    fn from_request(mut req: Request) -> OriginalUri fails { Rejection } { OriginalUri { value: req.original_uri() } }
+}
+
+/// The pattern of the matched route, with the prefixes of the [[Router.nest]] calls around it:
+/// `/users/{id}`. A fallback has none.
+pub struct MatchedPath { pub value: str }
+
+impl FromRequest for MatchedPath {
+    fn from_request(mut req: Request) -> MatchedPath fails { Rejection } {
+        match req.matched_path() {
+            .Some(p) => MatchedPath { value: p.to_owned() },
+            .None => fail Rejection.new(.MissingMatchedPath, "No matched path found"),
+        }
+    }
+}
+
+/// The pattern prefix of the [[Router.nest]] calls around the handler: `/api/{version}`.
+pub struct NestedPath { pub value: str }
+
+impl FromRequest for NestedPath {
+    fn from_request(mut req: Request) -> NestedPath fails { Rejection } {
+        match req.nested_path() {
+            .Some(p) => NestedPath { value: p.to_owned() },
+            .None => fail Rejection.new(.MissingNestedPath, "The matched route is not nested"),
+        }
+    }
+}
+
+/// The address of the peer, as the server accepted the connection.
+pub struct ConnectInfo { pub addr: std.sys.SocketAddr }
+
+impl FromRequest for ConnectInfo {
+    fn from_request(mut req: Request) -> ConnectInfo fails { Rejection } {
+        match req.peer {
+            .Some(addr) => ConnectInfo { addr: addr },
+            .None => fail Rejection.new(
+                .MissingConnectInfo,
+                "Missing request extension: Extension of type `bxum.ConnectInfo` was not found. Perhaps the server was not told the peer?",
+            ),
+        }
+    }
+}
+
+/// A value a middleware put in [[Request.extensions]]. A missing one is a `500`: the app forgot
+/// the middleware.
+///
+/// Unlike axum's, it is not a response part: a [[Response]] has no extensions to put it in, and
+/// middleware hands values on through the request alone.
+pub struct Extension<T: ExtensionKey + bind.Pack> { pub value: T }
+
+impl<T: ExtensionKey + bind.Pack> FromRequest for Extension<T> {
+    fn from_request(mut req: Request) -> Extension<T> fails { Rejection } {
+        match req.extensions.get<T>() {
+            .Some(value) => Extension { value },
+            .None => {
+                let key = ExtensionKey.extension_key<T>()
+                fail Rejection.new(
+                    .MissingExtension,
+                    "Missing request extension: Extension of type `${key}` was not found. Perhaps you forgot to add it? See `bxum.Extensions`.",
+                )
+            },
+        }
+    }
+}
+
+/// The host the client asked for, from the first of `Forwarded` (its `host`), `X-Forwarded-Host`
+/// and `Host`. Clients and proxies can set all three to anything: check the value before trusting
+/// it.
+pub struct Host { pub value: str }
+
+impl FromRequest for Host {
+    fn from_request(mut req: Request) -> Host fails { Rejection } {
+        if forwarded_param(req.headers, "host") is .Some(host) { return Host { value: host.to_owned() } }
+        if req.headers.get("x-forwarded-host") is .Some(host) { return Host { value: host.to_owned() } }
+        if req.headers.get("host") is .Some(host) { return Host { value: host.to_owned() } }
+        fail Rejection.new(.MissingHost, "No host found in request")
+    }
+}
+
+/// The scheme the client used, from the first of `Forwarded` (its `proto`) and
+/// `X-Forwarded-Proto`. The server speaks plain HTTP/1.1 itself, so with neither header there is
+/// none.
+pub struct Scheme { pub value: str }
+
+impl FromRequest for Scheme {
+    fn from_request(mut req: Request) -> Scheme fails { Rejection } {
+        if forwarded_param(req.headers, "proto") is .Some(proto) { return Scheme { value: proto.to_owned() } }
+        if req.headers.get("x-forwarded-proto") is .Some(proto) { return Scheme { value: proto.to_owned() } }
+        fail Rejection.new(.MissingHeader, "No scheme found in request")
+    }
+}
+
+/// The parameter `name` of the first element of the first `Forwarded` field (RFC 7239), without
+/// its quotes.
+priv fn forwarded_param(headers: HeaderMap, name: str) -> Option<view str> {
+    let .Some(value) = headers.get("forwarded") else { return .None }
+    let first_end = std.bytes.find_byte(value, 0, value.len(), ',')
+    let at: u64 = 0
+    while at < first_end {
+        let end = std.bytes.find_byte(value, at, first_end, ';')
+        let eq = std.bytes.find_byte(value, at, end, '=')
+        if eq < end && std.text.eq_ignore_ascii_case(std.text.trim_view(value[at..eq]), name) {
+            let v = std.text.trim_view(value[eq + 1..end])
+            let from: u64 = 0
+            let to = v.len()
+            while from < to && v.byte(from) == '"' { from += 1 }
+            while to > from && v.byte(to - 1) == '"' { to -= 1 }
+            return .Some(v[from..to])
+        }
+        at = end + 1
+    }
+    .None
+}

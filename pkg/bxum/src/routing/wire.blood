@@ -1,0 +1,173 @@
+/// The connection under a streaming handler.
+namespace bxum
+
+/// One end of a connection: a socket, or memory in tests.
+pub linear struct Wire {
+    /// `.None` in tests: what is sent stays in `sent`, and `inbox` is all there is to read.
+    priv fd: Option<std.os.Fd> = .None,
+    /// Bytes that arrived and were not read yet.
+    priv inbox: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv sent: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Whether [[Wire.write]] frames what it sends as HTTP/1.1 chunks.
+    priv is_chunked: bool = false,
+    priv is_broken: bool = false,
+}
+
+/// A wire that holds nothing, to stand in for one that is somewhere else.
+pub fn Wire.new() -> Wire { Wire {} }
+
+/// A wire over a socket.
+pub fn Wire.of_socket(move fd: std.os.Fd, move inbox: std.bytes.Bytes) -> Wire { Wire { fd: .Some(move fd), inbox } }
+
+/// A wire in memory, for tests.
+pub fn Wire.of_bytes(inbox: [u8]) -> Wire {
+    let w = Wire {}
+    w.inbox.push_bytes(inbox)
+    w
+}
+
+/// The socket; `.None` for a wire in memory.
+pub fn Wire.socket(w: Wire) -> Option<view std.os.Fd> { match w.fd { .Some(fd) => .Some(fd), .None => .None } }
+
+/// Everything sent on a wire in memory.
+pub fn Wire.sent(w: Wire) -> [u8] { w.sent.view_of() }
+
+/// Whether the peer is gone: later writes do nothing.
+pub fn Wire.is_broken(w: Wire) -> bool { w.is_broken }
+
+/// Sends `bytes` as they are. Returns whether the peer still takes data.
+pub fn Wire.send_raw(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
+    if w.is_broken { return false }
+    if w.fd is .Some(fd) {
+        w.is_broken = (try std.sys.Net.send(fd, bytes)) is .Err(_)
+    } else {
+        w.sent.push_bytes(bytes)
+    }
+    !w.is_broken
+}
+
+/// Sends `bytes` as part of a response body, framed as the head promised.
+pub fn Wire.write(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
+    // An empty chunk would end the body.
+    if bytes.is_empty() { return !w.is_broken }
+    if !w.is_chunked { return w.send_raw(bytes) }
+    let framed = std.bytes.Bytes.with_capacity(bytes.len() + 20)
+    framed.push_str(std.text.fmt_hex_u64(bytes.len(), 1))
+    framed.push_str("\r\n")
+    framed.push_bytes(bytes)
+    framed.push_str("\r\n")
+    w.send_raw(framed.view_of())
+}
+
+/// Frames what [[Wire.write]] sends as HTTP/1.1 chunks from here on.
+pub fn Wire.start_chunks(mut w: Wire) { w.is_chunked = true }
+
+/// Ends a chunked body.
+pub fn Wire.finish_chunks(mut w: Wire) needs { std.sys.Net } {
+    if w.is_chunked { let _ = w.send_raw(b"0\r\n\r\n") }
+    w.is_chunked = false
+}
+
+/// The bytes that arrived and were not taken by [[Wire.consume]].
+pub fn Wire.inbox(w: Wire) -> [u8] { w.inbox.view_of() }
+
+/// Drops the first `count` bytes of the inbox.
+pub fn Wire.consume(mut w: Wire, count: u64) { w.inbox.consume(count) }
+
+/// Waits for more bytes and adds them to the inbox. Returns how many came, 0 once the peer is
+/// done sending.
+pub fn Wire.fill(mut w: Wire) -> u64 needs { std.sys.Net } {
+    if w.fd is .Some(fd) {
+        return match try std.sys.Net.recv_upto(fd, mut w.inbox, 65_536) {
+            .Ok(n) => n,
+            .Err(_) => { w.is_broken = true; 0 },
+        }
+    }
+    0
+}
+
+/// Closes the socket, if there is one.
+pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
+    let Wire { fd, .. } = move w
+    if move fd is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Drops a wire without closing its socket: for one that has none, or gave it up.
+pub fn Wire.forget(move w: Wire) {
+    let Wire { fd, .. } = move w
+    if move fd is .Some(fd) { let _ = std.os.into_raw(move fd) }
+}
+
+/// Waits until the socket is readable (`.Some(true)`) or `deadline` passes (`.Some(false)`);
+/// `.None` when the wait fails. A wire without a socket is always readable: its inbox is all
+/// there is.
+pub fn Wire.wait_readable(w: Wire, deadline: u64) -> Option<bool> needs { std.sys.Poll } {
+    let .Some(fd) = w.fd else { return .Some(true) }
+    let s = std.sync.IoSlot.new()
+    let won: Option<bool> = try {
+        let io = s.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+        Option.Some(std.sync.wait_any(mut s, [io], .Some(deadline))? is .Some)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.tasks.Cancelled {} => .None,
+    }
+    let _ = try std.sync.IoSlot.close(move s)
+    won
+}
+
+/// The deadline for [[Wire.wait_readable]] that is `timeout_ns` from now.
+pub fn deadline_after(timeout_ns: u64) -> u64 {
+    let now = std.sync.wait_clock_ns()
+    if timeout_ns >= std.u64.MAX - 1 - now { std.u64.MAX - 1 } else { now + timeout_ns }
+}
+
+/// What came of reading a non-blocking socket.
+@derive(Copy, Eq, Show)
+pub enum Filled { Bytes, Blocked, Closed }
+
+/// What came of writing to a non-blocking socket.
+@derive(Copy, Eq, Show)
+pub enum SentPart { Bytes { count: u64 }, Blocked, Closed }
+
+/// Reads at most `max` bytes once from a non-blocking socket onto the inbox.
+pub fn Wire.try_fill(mut w: Wire, max: u64) -> Filled needs { std.sys.Net } {
+    let .Some(fd) = w.fd else { return .Closed }
+    match try std.sys.Net.recv_upto(fd, mut w.inbox, max) {
+        .Ok(0) => .Closed,
+        .Ok(_) => .Bytes,
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Closed },
+    }
+}
+
+/// Writes `a` then `b` once to a non-blocking socket.
+pub fn Wire.try_send2(w: Wire, a: [u8], b: [u8]) -> SentPart needs { std.sys.Net } {
+    let .Some(fd) = w.fd else { return .Closed }
+    match try std.sys.Net.send_vectored2(fd, a, b) {
+        .Ok(count) => .Bytes { count },
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Closed },
+    }
+}
+
+/// Sends a short message that an idle socket always has room for. Answers whether all of it went.
+pub fn Wire.send_now(w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
+    w.try_send2(bytes, []) == SentPart.Bytes { count: bytes.len() }
+}
+
+/// Takes the first `count` bytes of the inbox, which holds at least that many.
+pub fn Wire.take(mut w: Wire, count: u64) -> Vec<u8> {
+    if w.inbox.len() == count { return std.mem.replace(mut w.inbox, std.bytes.Bytes.new()).into_vec() }
+    let out = w.inbox.view_of()[0..count].to_vec()
+    w.inbox.consume(count)
+    out
+}
+
+/// Switches the socket between waiting and failing when nothing is ready. Answers whether it did.
+pub fn Wire.set_blocking(w: Wire, on: bool) -> bool needs { std.sys.Net } {
+    let .Some(fd) = w.fd else { return false }
+    (try std.sys.Net.set_nonblocking(fd, !on)).is_ok()
+}
+
+/// Tells the peer that nothing more comes.
+pub fn Wire.end_writes(w: Wire) needs { std.sys.Net } {
+    if w.fd is .Some(fd) { let _ = try std.sys.Net.shutdown_write(fd) }
+}

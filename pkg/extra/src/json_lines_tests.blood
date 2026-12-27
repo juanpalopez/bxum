@@ -1,0 +1,50 @@
+namespace bxum.extra
+
+@derive(std.Json, Eq, Show)
+priv struct JsonLinesUser { id: i32 }
+
+priv fn json_lines_app(mut r: bxum.Router) {
+    r.on(bxum.MethodFilter.POST, "/", { (lines: JsonLines<JsonLinesUser>) -> str =>
+        let ids = ""
+        for u in lines.items { std.text.push_i64(mut ids, u.id.to_i64()); ids.push(",") }
+        ids
+    })
+    r.on0(bxum.MethodFilter.GET, "/", { =>
+        let items: Vec<JsonLinesUser> = [JsonLinesUser { id: 1 }, JsonLinesUser { id: 2 }, JsonLinesUser { id: 3 }]
+        JsonLines { items }
+    })
+}
+
+priv fn json_lines_post(body: str) -> bxum.Response needs { std.sys.Net } {
+    bxum.oneshot(bxum.Request.new(.Post, "/").with_body(body), { mut r => json_lines_app(mut r) }) ?? bxum.Response.new(.InternalServerError)
+}
+
+test "json lines: extractor" {
+    provide { std.sys.Net.Live } {
+        let res = json_lines_post("{\"id\":1}\n{\"id\":2}\r\n\n{\"id\":3}")
+        assert res.status == .Ok
+        assert res.text() == "1,2,3,"
+        assert json_lines_post("").text() == ""
+    }
+}
+
+test "json lines: a bad line rejects with its line number" {
+    provide { std.sys.Net.Live } {
+        let res = json_lines_post("{\"id\":1}\n{\"id\":2}\n{\"id\":3}\n{\"id\":false}")
+        assert res.status == .UnprocessableEntity
+        assert res.text() == "Failed to deserialize the JSON body into the target type: id: invalid type: boolean, expected i32 at line 4 column 7"
+        let res = json_lines_post("{\"id\":1}\n{\"id\":2} {\"id\":3}\n")
+        assert res.status == .BadRequest
+        assert res.text() == "Failed to parse the request body as JSON: trailing characters at line 2 column 10"
+    }
+}
+
+test "json lines: response" {
+    provide { std.sys.Net.Live } {
+        let res = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => json_lines_app(mut r) })?
+        assert res.headers.get("content-type") == .Some("application/x-ndjson")
+        let users: Vec<JsonLinesUser> = []
+        for line in res.text().lines() { users.push(std.json.decode<JsonLinesUser>(line)?) }
+        assert users == [JsonLinesUser { id: 1 }, JsonLinesUser { id: 2 }, JsonLinesUser { id: 3 }]
+    }
+}

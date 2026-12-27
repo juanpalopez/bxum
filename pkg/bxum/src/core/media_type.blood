@@ -1,0 +1,24 @@
+/// Reading media types such as `text/html; charset=utf-8`, for extractors and middleware.
+namespace bxum
+
+/// Where the type and subtype of a media type such as `text/html; charset=utf-8` sit: `start..slash`
+/// and `slash + 1..end`; `params` is where the parameters start, at a `;` or the end.
+@derive(Copy)
+pub struct MediaType { pub start: u64, pub slash: u64, pub end: u64, pub params: u64 }
+
+/// Finds the type and subtype, which must be tokens.
+pub fn find_media_type(value: [u8]) -> Option<MediaType> {
+    let params = std.bytes.find_byte(value, 0, value.len(), ';')
+    let start: u64 = 0
+    while start < params && (value[start] == ' ' || value[start] == '\t') { start += 1 }
+    let end = params
+    while end > start && (value[end - 1] == ' ' || value[end - 1] == '\t') { end -= 1 }
+    let slash = std.bytes.find_byte(value, start, end, '/')
+    if slash == end || !is_field_name(value[start..slash]) || !is_field_name(value[slash + 1..end]) { return .None }
+    .Some(MediaType { start, slash, end, params })
+}
+
+/// Whether `s` starts with the ASCII text `prefix`, ignoring case.
+pub fn starts_with_ignore_case(s: str, prefix: str) -> bool {
+    s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) && std.text.eq_ignore_ascii_case(s[0..prefix.len()], prefix)
+}

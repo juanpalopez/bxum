@@ -1,0 +1,43 @@
+/// Newline-delimited JSON bodies (NDJSON, JSON Lines).
+namespace bxum.extra
+
+/// One JSON value per line. As an extractor it reads every line of the body into `items`; empty
+/// lines are skipped, and a line that is not a `T` rejects the request as [[bxum.Json]] would, with the
+/// body's line number in the message. As a response it writes each item on a line of its own,
+/// as `application/x-ndjson`.
+///
+/// The body is in memory before the handler runs, so this is a whole list, not a stream; a
+/// handler that wants to answer item by item writes them with [[bxum.Router.stream]].
+pub struct JsonLines<T: std.Json> { pub items: Vec<T> }
+
+impl<T: std.Json> bxum.FromRequest for JsonLines<T> {
+    fn from_request(mut req: bxum.Request) -> JsonLines<T> fails { bxum.Rejection } {
+        let body = req.take_body()?
+        let items: Vec<T> = []
+        let at: u64 = 0
+        let line: u64 = 0
+        while at < body.len() {
+            let start = at
+            let end = std.bytes.next_line(body, mut at)
+            line += 1
+            let text = body[start..end]
+            if std.bytes.trim_ascii(text).is_empty() { continue }
+            match try std.json.decode_bytes<T>(text) {
+                .Ok(item) => items.push(item),
+                .Err(bad) => fail bxum.json_rejection(text, bad, line - 1),
+            }
+        }
+        JsonLines { items }
+    }
+}
+
+impl<T: std.Json> bxum.IntoResponse for JsonLines<T> {
+    fn into_response(move x: JsonLines<T>) -> bxum.Response {
+        let out = std.bytes.Bytes.new()
+        for item in x.items {
+            out.push_str(std.json.encode(item))
+            out.push_byte('\n')
+        }
+        bxum.Response.of(out.into_vec(), "application/x-ndjson")
+    }
+}

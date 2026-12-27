@@ -1,0 +1,614 @@
+/// Routing.
+///
+/// An app is a function that takes a [[Router]] and names its routes:
+///
+///     fn app(mut r: bxum.Router, db: Db) needs { std.sys.Clock } {
+///         r.get0("/", { => "Hello, World!" })
+///         r.get("/users/{id}", { id => show_user(db, id) })
+///         r.post("/users", { body => create_user(db, body) })
+///     }
+///
+/// `bxum` runs it once to learn the routes ([[RouteTable.build]]), and once per request with the
+/// matched route already known: every call then returns at once, except the one whose handler
+/// answers. That is what lets a handler borrow the app's state and use its services: Blood cannot
+/// store a closure that captures, and a stored function cannot say what it `needs`. So an app must
+/// name the same routes every time; it must not branch on a clock or on state that changes.
+///
+/// Calling another function with the same router is axum's `merge`.
+///
+/// Fallbacks answer what no route takes, under the prefix of the [[Router.nest]] they are named
+/// in, whatever their position among the routes. A nested router without a fallback of its own
+/// uses the one of the nearest enclosing prefix that has one, as axum does, and so does a nested
+/// router that only names the other kind ([[Router.fallback]] or
+/// [[Router.method_not_allowed_fallback]]). Layers ([[Router.layer]]) around a fallback wrap it;
+/// route layers ([[Router.route_layer]]) never do.
+namespace bxum
+
+/// Where a route sits: the scopes ([[Router.nest]], [[Router.layer]], ..) to enter, by their
+/// position among their siblings, and the route's position in the last one.
+@derive(Eq, Show)
+priv struct RoutePlace { scopes: Vec<u32> = [], leaf: u32 = 0 }
+
+/// What answers a request that no handler takes.
+@derive(Copy, Eq)
+priv enum Miss { NotFound, MethodNotAllowed }
+
+priv struct RouteEndpoint {
+    methods: MethodFilter,
+    place: RoutePlace,
+    body_limit: u64,
+    miss_depth: u64,
+    /// Whether it is a [[Router.receive]] route.
+    receives: bool = false,
+}
+
+/// The fallbacks of one [[Router.nest]] prefix, or of the app (`prefix` empty).
+priv struct RouteFallback {
+    prefix: str = "",
+    not_found: Option<RouteEndpoint> = .None,
+    wrong_method: Option<RouteEndpoint> = .None,
+}
+
+/// A scope as it was left: what it held itself.
+priv struct ScopeShape { scopes: Vec<u32>, is_layer: bool, leaves: u32, children: u32 }
+
+/// The routes of an app, which every worker reads.
+pub struct RouteTable {
+    priv tree: PathTree = PathTree {},
+    /// By entry of `tree`, in the order they were named.
+    priv endpoints: Vec<Vec<RouteEndpoint>> = [],
+    /// `prefix`, `prefix/` and `prefix/{*fallback}` of every prefix with a fallback.
+    priv prefixes: PathTree = PathTree {},
+    /// By entry of `prefixes`: the index in `fallbacks`.
+    priv fallback_of: Vec<u32> = [],
+    priv fallbacks: Vec<RouteFallback> = [],
+    priv root: RouteFallback = RouteFallback {},
+    /// The layers that hold every route of the app: a request no route takes goes through them.
+    priv outer: Vec<u32> = [],
+    priv shapes: Vec<ScopeShape> = [],
+    priv error: Option<RouteError> = .None,
+}
+
+/// The target of one request.
+pub struct RouteMatch {
+    priv place: RoutePlace,
+    priv miss: Option<Miss> = .None,
+    priv is_fallback: bool = false,
+    /// The `Allow` value a `405` answer gets, where the path has routes.
+    priv allow: Option<str> = .None,
+    priv params: Vec<PathParam> = [],
+    priv pattern: Option<str> = .None,
+    /// How many body bytes the route takes.
+    pub body_limit: u64 = DEFAULT_BODY_LIMIT,
+    /// Whether the handler reads the body itself ([[Router.receive]]).
+    pub receives: bool = false,
+}
+
+/// The body limit where no [[Router.body_limit]] is set: 2 MiB.
+pub const DEFAULT_BODY_LIMIT: u64 = 2_097_152
+
+/// Learns the routes of an app, or answers one request with them (see the top of this file).
+pub linear struct Router {
+    /// Whether this run learns the routes into `table`, rather than answers a request.
+    priv is_collecting: bool,
+    priv table: RouteTable = RouteTable {},
+    priv want: RoutePlace = RoutePlace {},
+    priv miss: Option<Miss> = .None,
+    priv is_fallback: bool = false,
+    priv allow: Option<str> = .None,
+    priv req: Request,
+    priv out: Option<Response> = .None,
+    /// The connection, while the body of a [[Router.stream]] route is written.
+    priv wire: Wire = Wire {},
+    priv is_streaming: bool = false,
+    /// Where the body on `wire` stands, while a [[Router.receive]] route is answered.
+    priv incoming: BodyProgress = BodyProgress {},
+    /// Whether the route being named is a [[Router.receive]] one.
+    priv names_receiver: bool = false,
+    /// The scopes entered so far.
+    priv scopes: Vec<u32> = [],
+    priv next_scope: u32 = 0,
+    priv next_leaf: u32 = 0,
+    priv prefix: str = "",
+    priv body_limit: u64 = DEFAULT_BODY_LIMIT,
+    /// How many of `scopes` a miss may enter: none from the first [[Router.route_layer]] on.
+    priv miss_depth: Option<u64> = .None,
+}
+
+/// What the scope around the current one has to get back.
+@derive(Copy)
+priv struct ScopeMark { next_scope: u32, next_leaf: u32, body_limit: u64, miss_depth: Option<u64> }
+
+/// Runs `app` once and keeps its routes.
+pub fn RouteTable.build(app: (mut Router) -> ()) -> RouteTable from {} fails { RouteError } {
+    let r = Router {
+        is_collecting: true,
+        table: RouteTable { tree: PathTree.new(), prefixes: PathTree.new() },
+        req: empty_request(),
+    }
+    app(mut r)
+    r.close_scope(false)
+    let Router { table, wire, .. } = move r
+    wire.forget()
+    if table.error is .Some(e) { fail e.clone() }
+    table.outer = table.outer_layers()
+    table.inherit_fallbacks()
+    table
+}
+
+/// Follows the layers from the top for as long as each one holds all the rest.
+priv fn RouteTable.outer_layers(t: RouteTable) -> Vec<u32> {
+    let at: Vec<u32> = []
+    while true {
+        let alone = t.shapes.any({ s => s.scopes == at && s.leaves == 0 && s.children == 1 })
+        if !alone { break }
+        at.push(0)
+        if !t.shapes.any({ s => s.scopes == at && s.is_layer }) {
+            at.truncate(at.len() - 1)
+            break
+        }
+    }
+    at
+}
+
+/// Gives every prefix the fallbacks it lacks from the nearest enclosing prefix that has them.
+priv fn RouteTable.inherit_fallbacks(mut t: RouteTable) {
+    let own = t.fallbacks.clone()
+    for i in 0..own.len() {
+        let inner = own[i].prefix
+        let not_found_at: u64 = 0
+        let wrong_method_at: u64 = 0
+        for o in own {
+            let outer = o.prefix
+            if outer.len() >= inner.len() || !inner.starts_with(outer) || inner.byte(outer.len()) != '/' { continue }
+            if own[i].not_found is .None && o.not_found is .Some && outer.len() > not_found_at {
+                t.fallbacks[i].not_found = o.not_found.clone()
+                not_found_at = outer.len()
+            }
+            if own[i].wrong_method is .None && o.wrong_method is .Some && outer.len() > wrong_method_at {
+                t.fallbacks[i].wrong_method = o.wrong_method.clone()
+                wrong_method_at = outer.len()
+            }
+        }
+    }
+}
+
+/// Finds what answers `method` on `path`, which is still percent-encoded.
+pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
+    let found = t.tree.lookup(path)
+    let .Some(m) = move found else { return t.miss_at(path, .NotFound, t.outer.clone(), .None) }
+    let endpoints = t.endpoints[m.entry.to_u64()]
+    // The tail of a prefix whose fallback answers.
+    if endpoints.is_empty() { return t.miss_at(path, .NotFound, t.outer.clone(), .None) }
+    if pick(endpoints, method) is .Some(i) {
+        let e = endpoints[i]
+        // `any` beside routes for named methods is their fallback: a 405 it gives says which.
+        let allow: Option<str> = if e.methods == MethodFilter.ANY && endpoints.len() > 1 { .Some(allow_of(endpoints)) } else { .None }
+        return RouteMatch {
+            place: e.place.clone(),
+            allow,
+            params: m.params,
+            pattern: .Some(t.tree.pattern(m.entry).to_owned()),
+            body_limit: e.body_limit,
+            receives: e.receives,
+        }
+    }
+    t.miss_at(path, .MethodNotAllowed, shared_scopes(endpoints), .Some(allow_of(endpoints)))
+}
+
+/// The route for `method`: one that names it, for HEAD one that names GET, then `any`.
+priv fn pick(endpoints: [RouteEndpoint], method: Method) -> Option<u64> {
+    let wanted = MethodFilter.of(method)
+    let any: Option<u64> = .None
+    let get: Option<u64> = .None
+    for i in 0..endpoints.len() {
+        let methods = endpoints[i].methods
+        if methods == MethodFilter.ANY {
+            any = .Some(i)
+        } else if methods.overlaps(wanted) {
+            return .Some(i)
+        } else if methods.overlaps(MethodFilter.GET) {
+            get = .Some(i)
+        }
+    }
+    if method is .Head && get is .Some { return get }
+    any
+}
+
+/// The `Allow` value of a path: its methods in the order the routes named them.
+priv fn allow_of(endpoints: [RouteEndpoint]) -> str {
+    let out = ""
+    let seen = MethodFilter.NONE
+    for e in endpoints { if e.methods != MethodFilter.ANY { push_allow(mut out, mut seen, e.methods) } }
+    out
+}
+
+/// The scopes every route of a path sits in, short of the route layers: what a 405 goes through.
+priv fn shared_scopes(endpoints: [RouteEndpoint]) -> Vec<u32> {
+    let first = endpoints[0].place.scopes
+    let n = endpoints[0].miss_depth
+    for e in endpoints {
+        let k: u64 = 0
+        while k < n && k < e.miss_depth && e.place.scopes[k] == first[k] { k += 1 }
+        n = k
+    }
+    first.view_of()[0..n].to_vec()
+}
+
+priv fn RouteTable.miss_at(t: RouteTable, path: str, miss: Miss, move scopes: Vec<u32>, move allow: Option<str>) -> RouteMatch {
+    let wrong_method = miss is .MethodNotAllowed
+    let found = t.prefixes.lookup(path)
+    if move found is .Some(m) {
+        let f = t.fallbacks[t.fallback_of[m.entry.to_u64()].to_u64()]
+        let e = if wrong_method { f.wrong_method } else { f.not_found }
+        if e is .Some(e) {
+            let params = m.params
+            // The tail that `{*fallback}` took is not a parameter of the app's.
+            if t.prefixes.pattern(m.entry).ends_with(FALLBACK_TAIL) { params.truncate(params.len() - 1) }
+            return RouteMatch { place: e.place.clone(), is_fallback: true, allow, params, body_limit: e.body_limit }
+        }
+    }
+    let e = if wrong_method { t.root.wrong_method } else { t.root.not_found }
+    if e is .Some(e) { return RouteMatch { place: e.place.clone(), is_fallback: true, allow, body_limit: e.body_limit } }
+    RouteMatch { place: RoutePlace { scopes }, miss: .Some(miss), allow }
+}
+
+priv const FALLBACK_TAIL: str = "/{*fallback}"
+
+/// Answers `req` by running the app with the target `m` that [[RouteTable.find]] gave. When the
+/// response's body is [[Body.Stream]], [[RouteMatch.stream]] writes it.
+///
+/// A successful answer to CONNECT has no body and no framing headers (RFC 9110 section 9.3.6).
+pub fn RouteMatch.answer(m: RouteMatch, mut req: Request, app: (mut Router) -> ()) -> Response from {} {
+    let body = BodyStream { wire: Wire {}, progress: BodyProgress { limit: m.body_limit } }
+    let out = m.answer_reading(mut req, mut body, app)
+    let BodyStream { wire, .. } = move body
+    wire.forget()
+    out
+}
+
+/// [[RouteMatch.answer]] for a [[Router.receive]] route, whose handler reads `body`.
+pub fn RouteMatch.answer_reading(m: RouteMatch, mut req: Request, mut body: BodyStream, app: (mut Router) -> ()) -> Response from {} {
+    req.original = .Some(req.uri.clone())
+    let r = m.router(mut req)
+    std.mem.replace(mut r.wire, std.mem.replace(mut body.wire, Wire {})).forget()
+    r.incoming = body.progress
+    app(mut r)
+    let out = r.take_out()
+    req = std.mem.replace(mut r.req, empty_request())
+    let Router { wire, incoming, .. } = move r
+    std.mem.replace(mut body.wire, move wire).forget()
+    body.progress = incoming
+    if req.method is .Connect && out.status.is_success() {
+        out.headers.remove("content-length")
+        out.headers.remove("transfer-encoding")
+        out.body = .Empty
+    }
+    out
+}
+
+/// Runs the streaming handler of the matched route on `wire`, and gives the wire back. `req` is the
+/// one that [[RouteMatch.answer]] left.
+pub fn RouteMatch.stream(m: RouteMatch, mut req: Request, move wire: Wire, app: (mut Router) -> ()) -> Wire {
+    if req.original is .Some(u) { req.uri = u.clone() }
+    let r = m.router(mut req)
+    r.is_streaming = true
+    std.mem.replace(mut r.wire, move wire).forget()
+    app(mut r)
+    let Router { wire, .. } = move r
+    wire
+}
+
+priv fn RouteMatch.router(m: RouteMatch, mut req: Request) -> Router {
+    req.params = m.params.clone()
+    req.matched_path = m.pattern.clone()
+    req.nested_path = .None
+    Router {
+        is_collecting: false,
+        want: m.place.clone(),
+        miss: m.miss,
+        is_fallback: m.is_fallback,
+        allow: m.allow.clone(),
+        req: std.mem.replace(mut req, empty_request()),
+    }
+}
+
+/// The answer the scope left, or the default one for a miss. A 405 gets the path's `Allow`.
+priv fn Router.take_out(mut r: Router) -> Response {
+    let out = match std.mem.take(mut r.out) {
+        .Some(out) => out,
+        .None => match r.miss {
+            .Some(.NotFound) => Response.new(.NotFound),
+            .Some(.MethodNotAllowed) => Response.new(.MethodNotAllowed),
+            // The app did not name the route it named before.
+            .None => Response.new(.InternalServerError),
+        },
+    }
+    if out.status is .MethodNotAllowed && !out.headers.contains("allow") {
+        if r.allow is .Some(allow) { out.headers.insert("allow", allow) }
+    }
+    out
+}
+
+/// [[Router.take_out]] for the other files of the package.
+priv fn take_answer(mut r: Router) -> Response { r.take_out() }
+
+/// Makes [[RouteTable.build]] fail with `reason`: how a middleware refuses options that cannot
+/// work, when the server starts and not at the first request.
+pub fn Router.refuse(mut r: Router, reason: str) {
+    if r.is_collecting { r.table.fail_once(.BadPattern { pattern: r.prefix.clone(), reason: reason.clone() }) }
+}
+
+/// Counts a route. While collecting, puts it in the table; while answering, says whether it is
+/// the one.
+priv fn reaches_route(mut r: Router, methods: MethodFilter, path: str) -> bool {
+    let leaf = r.next_leaf
+    r.next_leaf += 1
+    if !r.is_collecting { return r.is_wanted(leaf) }
+    if !path.starts_with("/") {
+        r.table.fail_once(.BadPattern { pattern: path.clone(), reason: "it must start with `/`" })
+        return false
+    }
+    let e = r.endpoint(methods, leaf)
+    r.table.add(join_path(r.prefix, path), move e)
+    false
+}
+
+priv fn Router.endpoint(r: Router, methods: MethodFilter, leaf: u32) -> RouteEndpoint {
+    RouteEndpoint {
+        methods,
+        place: RoutePlace { scopes: r.scopes.clone(), leaf },
+        body_limit: r.body_limit,
+        miss_depth: r.miss_depth ?? r.scopes.len(),
+        receives: r.names_receiver,
+    }
+}
+
+priv fn Router.is_wanted(r: Router, leaf: u32) -> bool {
+    r.miss is .None && r.want.leaf == leaf && r.scopes.len() == r.want.scopes.len()
+}
+
+/// Keeps the first error: it is the one [[RouteTable.build]] reports.
+priv fn RouteTable.fail_once(mut t: RouteTable, move error: RouteError) {
+    if t.error is .None { t.error = .Some(error) }
+}
+
+priv fn RouteTable.add(mut t: RouteTable, pattern: str, move e: RouteEndpoint) {
+    if t.error is .Some { return }
+    let entry = try t.tree.insert(pattern)
+    match entry {
+        .Err(error) => { t.error = .Some(error) },
+        .Ok(i) => {
+            if i.to_u64() == t.endpoints.len() { t.endpoints.push([]) }
+            for other in t.endpoints[i.to_u64()] {
+                let same_kind = (other.methods == MethodFilter.ANY) == (e.methods == MethodFilter.ANY)
+                if same_kind && other.methods.overlaps(e.methods) {
+                    t.error = .Some(.Overlap { pattern: pattern.clone(), methods: e.methods.allow() })
+                    return
+                }
+            }
+            t.endpoints[i.to_u64()].push(move e)
+        },
+    }
+}
+
+/// `prefix` never ends the joined pattern with a slash of its own: `/api` and `/` make `/api`.
+priv fn join_path(prefix: str, path: str) -> str {
+    if prefix.is_empty() { return path.clone() }
+    if path == "/" { return prefix.clone() }
+    "${prefix}${path}"
+}
+
+/// Enters the next scope if the request's route is in it, and always while collecting.
+priv fn Router.enter(mut r: Router) -> Option<ScopeMark> {
+    let id = r.next_scope
+    r.next_scope += 1
+    if !r.is_collecting {
+        let depth = r.scopes.len()
+        if r.out is .Some || depth >= r.want.scopes.len() || r.want.scopes[depth] != id { return .None }
+    }
+    let mark = ScopeMark { next_scope: r.next_scope, next_leaf: r.next_leaf, body_limit: r.body_limit, miss_depth: r.miss_depth }
+    r.scopes.push(id)
+    r.next_scope = 0
+    r.next_leaf = 0
+    .Some(mark)
+}
+
+priv fn Router.close_scope(mut r: Router, is_layer: bool) {
+    r.table.shapes.push(ScopeShape { scopes: r.scopes.clone(), is_layer, leaves: r.next_leaf, children: r.next_scope })
+}
+
+priv fn Router.leave(mut r: Router, mark: ScopeMark, is_layer: bool = false) {
+    if r.is_collecting { r.close_scope(is_layer) }
+    r.scopes.truncate(r.scopes.len() - 1)
+    r.next_scope = mark.next_scope
+    r.next_leaf = mark.next_leaf
+    r.body_limit = mark.body_limit
+    r.miss_depth = mark.miss_depth
+}
+
+/// Enters the scope of a middleware, if the request's route is in it. A route layer
+/// (`is_layer` false) keeps misses out: they stop at the scope around it.
+priv fn enter_layer(mut r: Router, is_layer: bool) -> Option<ScopeMark> {
+    let mark = r.enter()
+    if mark is .Some && r.is_collecting && !is_layer && r.miss_depth is .None { r.miss_depth = .Some(r.scopes.len() - 1) }
+    mark
+}
+
+priv fn leave_layer(mut r: Router, mark: ScopeMark, is_layer: bool) { r.leave(mark, is_layer) }
+
+/// Whether the middleware of the scope just entered runs: only while answering the head, and a
+/// route layer never wraps a fallback.
+priv fn runs_middleware(r: Router, is_layer: bool) -> bool {
+    !r.is_collecting && !r.is_streaming && (is_layer || !r.is_fallback)
+}
+
+/// Answers `q` with the routes of the scope: what a middleware's `next` does.
+priv fn answer_inner(mut r: Router, mut q: Request, routes: (mut Router) -> ()) -> Response {
+    r.req = std.mem.replace(mut q, empty_request())
+    routes(mut r)
+    let answer = r.take_out()
+    q = std.mem.replace(mut r.req, empty_request())
+    answer
+}
+
+/// Puts `prefix` before every route of `routes`, and takes it off the path their handlers see.
+///
+/// `prefix` starts with `/`, does not end with one, and has no `{*rest}`; the routes see the
+/// captures of `prefix` before their own. Fallbacks named in `routes` answer under `prefix`.
+pub fn Router.nest(mut r: Router, prefix: str, routes: (mut Router) -> ()) {
+    let .Some(mark) = r.enter() else { return }
+    if r.is_collecting {
+        let reason = if prefix == "/" || prefix.is_empty() {
+            "nothing to nest under; call the function with the routes"
+        } else if !prefix.starts_with("/") {
+            "Nesting paths must start with a `/`."
+        } else if prefix.ends_with("/") {
+            "Nesting paths must not end with a `/`."
+        } else if prefix.contains("{*") {
+            "nested routes cannot contain wildcards (*)"
+        } else { "" }
+        if !reason.is_empty() { r.table.fail_once(.BadPattern { pattern: prefix.clone(), reason }) }
+    }
+    let outer = std.mem.replace(mut r.prefix, "")
+    r.prefix = join_path(outer, prefix)
+    if !r.is_collecting {
+        r.req.nested_path = .Some(r.prefix.clone())
+        r.req.uri.path = strip_prefix(r.req.uri.path, prefix)
+    }
+    routes(mut r)
+    if !r.is_collecting && r.out is .None { r.out = .Some(r.take_out()) }
+    r.prefix = move outer
+    r.leave(mark)
+}
+
+/// Takes as many segments off `path` as `prefix` has. What is left starts with `/`.
+priv fn strip_prefix(path: str, prefix: str) -> str {
+    let at: u64 = 0
+    for i in 0..prefix.len() {
+        if prefix.byte(i) == '/' && i + 1 < prefix.len() {
+            if at < path.len() { at = std.bytes.find_byte(path, at + 1, path.len(), '/') }
+        }
+    }
+    if at >= path.len() { return "/" }
+    path[at..].clone()
+}
+
+/// Lets the routes of `routes` take bodies of up to `limit` bytes, in place of
+/// [[DEFAULT_BODY_LIMIT]].
+pub fn Router.body_limit(mut r: Router, limit: u64, routes: (mut Router) -> ()) {
+    let before = r.body_limit
+    r.body_limit = limit
+    routes(mut r)
+    r.body_limit = before
+}
+
+/// Answers whatever no route under the current prefix takes, with `handler`, which takes one
+/// extractor. A [[Router.method_not_allowed_fallback]] takes the requests whose path has routes.
+pub fn Router.fallback<A: FromRequest, R: IntoResponse>(mut r: Router, handler: A -> R) {
+    if r.reaches_fallback(false) { r.out = .Some(run_handler(mut r.req, handler)) }
+}
+
+/// [[Router.fallback]] with a handler that takes no extractor.
+pub fn Router.fallback0<R: IntoResponse>(mut r: Router, handler: () -> R) {
+    if r.reaches_fallback(false) { r.out = .Some(handler().into_response()) }
+}
+
+/// Answers the requests under the current prefix whose path has routes, but none for their
+/// method, in place of `405 Method Not Allowed`. A `405` it gives gets the `Allow` header of the
+/// path unless it sets one.
+pub fn Router.method_not_allowed_fallback<A: FromRequest, R: IntoResponse>(mut r: Router, handler: A -> R) {
+    if r.reaches_fallback(true) { r.out = .Some(run_handler(mut r.req, handler)) }
+}
+
+/// [[Router.method_not_allowed_fallback]] with a handler that takes no extractor.
+pub fn Router.method_not_allowed_fallback0<R: IntoResponse>(mut r: Router, handler: () -> R) {
+    if r.reaches_fallback(true) { r.out = .Some(handler().into_response()) }
+}
+
+/// Extracts `A` and answers with `handler`, or with the rejection.
+priv fn run_handler<A: FromRequest, R: IntoResponse>(mut req: Request, handler: A -> R) -> Response {
+    match try A.from_request(mut req) {
+        .Ok(a) => handler(a).into_response(),
+        .Err(e) => e.into_response(),
+    }
+}
+
+priv fn Router.reaches_fallback(mut r: Router, is_wrong_method: bool) -> bool {
+    let leaf = r.next_leaf
+    r.next_leaf += 1
+    if !r.is_collecting { return r.is_wanted(leaf) }
+    let e = r.endpoint(MethodFilter.ANY, leaf)
+    r.table.add_fallback(r.prefix, move e, is_wrong_method)
+    false
+}
+
+priv fn RouteTable.add_fallback(mut t: RouteTable, prefix: str, move e: RouteEndpoint, is_wrong_method: bool) {
+    if t.error is .Some { return }
+    let group = t.fallbacks.len()
+    if !prefix.is_empty() {
+        for pattern in [prefix.clone(), "${prefix}/", "${prefix}${FALLBACK_TAIL}"] {
+            match try t.prefixes.insert(pattern) {
+                .Ok(i) => {
+                    if i.to_u64() == t.fallback_of.len() {
+                        t.fallback_of.push(group.to_u32())
+                    } else {
+                        group = t.fallback_of[i.to_u64()].to_u64()
+                    }
+                },
+                .Err(error) => { t.error = .Some(error); return },
+            }
+        }
+        if group == t.fallbacks.len() { t.fallbacks.push(RouteFallback { prefix: prefix.clone() }) }
+        // As in axum, the prefix then belongs to the nested router: its fallback outranks the
+        // outer routes that only a capture or `{*rest}` would take there.
+        if !is_wrong_method { t.add_tail_routes(prefix) }
+    }
+    let f = if prefix.is_empty() { t.root } else { t.fallbacks[group] }
+    let taken = if is_wrong_method { f.wrong_method is .Some } else { f.not_found is .Some }
+    if taken {
+        t.error = .Some(.Overlap { pattern: prefix.clone(), methods: "fallback" })
+        return
+    }
+    if prefix.is_empty() {
+        if is_wrong_method { t.root.wrong_method = .Some(e) } else { t.root.not_found = .Some(e) }
+    } else {
+        if is_wrong_method { t.fallbacks[group].wrong_method = .Some(e) } else { t.fallbacks[group].not_found = .Some(e) }
+    }
+}
+
+/// Puts the patterns of a fallback prefix in the route tree, without endpoints.
+priv fn RouteTable.add_tail_routes(mut t: RouteTable, prefix: str) {
+    for pattern in [prefix.clone(), "${prefix}/", "${prefix}${FALLBACK_TAIL}"] {
+        match try t.tree.insert(pattern) {
+            .Ok(i) => { if i.to_u64() == t.endpoints.len() { t.endpoints.push([]) } },
+            .Err(error) => { t.fail_once(move error) },
+        }
+    }
+}
+/// Writes the response body by hand: `head` answers with the head, whose body is ignored, and
+/// `body` then sends the rest on the wire. Middleware sees the head only.
+pub fn Router.stream<A: FromRequest>(
+    mut r: Router,
+    methods: MethodFilter,
+    path: str,
+    head: A -> Response from {},
+    body: (A, mut Wire) -> (),
+) {
+    if !reaches_route(mut r, methods, path) { return }
+    if r.is_streaming {
+        if (try A.from_request(mut r.req)) is .Ok(a) { body(a, mut r.wire) }
+        return
+    }
+    // The body handler extracts again, so leave the request as it is.
+    let kept = r.req.clone()
+    r.out = .Some(match try A.from_request(mut r.req) {
+        .Ok(a) => {
+            let res = head(a)
+            if res.status.is_success() || res.status is .SwitchingProtocols { res.body = .Stream }
+            res
+        },
+        .Err(e) => e.into_response(),
+    })
+    r.req = kept
+}

@@ -1,0 +1,296 @@
+namespace bxum.ws
+
+/// Decodes `input` with a fresh reader, either whole or fed a byte at a time.
+priv fn ws_decode(r: FrameReader, input: [u8], is_bytewise: bool) -> Vec<Message> fails { WebSocketError } {
+    let reader = r.clone()
+    let buf = std.bytes.Bytes.new()
+    let out: Vec<Message> = []
+    let fed: u64 = 0
+    while fed < input.len() {
+        let step = if is_bytewise { 1 } else { input.len() }
+        buf.push_bytes(input[fed..fed + step])
+        fed += step
+        while true {
+            let d = reader.read(buf.view_of())?
+            if d.used == 0 { break }
+            buf.consume(d.used)
+            if move d.message is .Some(m) { out.push(m) }
+        }
+    }
+    assert buf.is_empty()
+    out
+}
+
+/// Decodes `input` both ways and checks that they agree.
+priv fn ws_decode_both(role: Role, input: [u8]) -> Vec<Message> fails { WebSocketError } {
+    let r = FrameReader.new(role)
+    let whole = ws_decode(r, input, false)?
+    assert ws_decode(r, input, true)? == whole
+    whole
+}
+
+/// The error a server (or client) reader fails with on `input`, fed whole and bytewise.
+priv fn ws_refusal(r: FrameReader, input: [u8]) -> str {
+    let whole = match try ws_decode(r, input, false) { .Ok(_) => "ok", .Err(e) => "$e" }
+    let bytewise = match try ws_decode(r, input, true) { .Ok(_) => "ok", .Err(e) => "$e" }
+    assert whole == bytewise
+    whole
+}
+
+priv fn ws_frame(fin: bool, opcode: Opcode, payload: [u8], mask: Option<[u8; 4]>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    write_frame(mut out, fin, opcode, payload, mask)
+    out.into_vec()
+}
+
+priv const WS_RFC_MASK: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+
+test "RFC 6455 section 5.7: single-frame text, unmasked and masked" {
+    let plain: Vec<u8> = [0x81, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    assert ws_decode_both(.Client, plain)? == [Message.text("Hello")]
+    let masked: Vec<u8> = [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    assert ws_decode_both(.Server, masked)? == [Message.text("Hello")]
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, Message.text("Hello"), .None)?
+    assert out.view_of() == plain.view_of()
+    out.clear()
+    write_message(mut out, Message.text("Hello"), .Some(WS_RFC_MASK))?
+    assert out.view_of() == masked.view_of()
+}
+
+test "RFC 6455 section 5.7: a fragmented text message" {
+    let input: Vec<u8> = [0x01, 0x03, 0x48, 0x65, 0x6c, 0x80, 0x02, 0x6c, 0x6f]
+    assert ws_decode_both(.Client, input)? == [Message.text("Hello")]
+    let first = ws_frame(false, .Text, b"Hel", .None)
+    first.append_move(ws_frame(true, .Continuation, b"lo", .None))
+    assert first == input
+}
+
+test "RFC 6455 section 5.7: an unmasked ping and a masked pong" {
+    let ping: Vec<u8> = [0x89, 0x05, 0x48, 0x65, 0x6c, 0x6c, 0x6f]
+    assert ws_decode_both(.Client, ping)? == [Message.Ping { bytes: b"Hello".to_vec() }]
+    let pong: Vec<u8> = [0x8a, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    assert ws_decode_both(.Server, pong)? == [Message.Pong { bytes: b"Hello".to_vec() }]
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, .Pong { bytes: b"Hello".to_vec() }, .Some(WS_RFC_MASK))?
+    assert out.view_of() == pong.view_of()
+}
+
+test "RFC 6455 section 5.7: 256 bytes and 64 KiB in one unmasked binary frame" {
+    let small: Vec<u8> = [(i % 251).to_u8() for i in 0..256]
+    let input: Vec<u8> = [0x82, 0x7e, 0x01, 0x00]
+    input.append_copy(small)
+    assert ws_decode_both(.Client, input)? == [Message.Binary { bytes: small.clone() }]
+    assert ws_frame(true, .Binary, small, .None) == input
+
+    let big: Vec<u8> = [(i % 253).to_u8() for i in 0..65_536]
+    let input: Vec<u8> = [0x82, 0x7f, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00]
+    input.append_copy(big)
+    assert ws_decode_both(.Client, input)? == [Message.Binary { bytes: big.clone() }]
+    assert ws_frame(true, .Binary, big, .None) == input
+}
+
+test "RFC 6455 section 1.3: the accept key" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "masking is its own inverse at every length and alignment" {
+    for n in 0..80 {
+        let data: Vec<u8> = [(i * 7).to_u8() for i in 0..n]
+        let copy = data.clone()
+        apply_mask(mut data.view_of_mut(), [1, 2, 3, 250])
+        for i in 0..n { assert data[i] == copy[i] ^ [1u8, 2, 3, 250][i % 4] }
+        apply_mask(mut data.view_of_mut(), [1, 2, 3, 250])
+        assert data == copy
+    }
+}
+
+test "lengths not in their shortest form, and over 2^63, are refused" {
+    let server = FrameReader.new(.Client)
+    // 5 bytes written in 16 bits, and 200 bytes in 64 bits.
+    let short16: Vec<u8> = [0x82, 0x7e, 0x00, 0x05, 1, 2, 3, 4, 5]
+    assert ws_refusal(server, short16) == "WebSocketError.Protocol { reason: length not in its shortest form }"
+    let short64: Vec<u8> = [0x82, 0x7f, 0, 0, 0, 0, 0, 0, 0, 200]
+    assert ws_refusal(server, short64) == "WebSocketError.Protocol { reason: length not in its shortest form }"
+    let huge: Vec<u8> = [0x82, 0x7f, 0x80, 0, 0, 0, 0, 0, 0, 0]
+    assert ws_refusal(server, huge) == "WebSocketError.Protocol { reason: length over 2^63 }"
+}
+
+test "a frame or message over the limit is refused from its head" {
+    let r = FrameReader { role: .Client, max_frame_size: 10, max_message_size: 15 }
+    // Only the head of an 11-byte frame: the payload never needs to arrive.
+    let head: Vec<u8> = [0x82, 0x0b]
+    assert ws_refusal(r, head) == "WebSocketError.TooLong { size: 11, limit: 10 }"
+    let parts = ws_frame(false, .Binary, b"0123456789", .None)
+    parts.append_move(ws_frame(true, .Continuation, b"012345", .None))
+    assert ws_refusal(r, parts) == "WebSocketError.TooLong { size: 16, limit: 15 }"
+    let fits = ws_frame(false, .Binary, b"0123456789", .None)
+    fits.append_move(ws_frame(true, .Continuation, b"01234", .None))
+    assert ws_decode(r, fits, true)? == [Message.binary(b"012345678901234")]
+}
+
+test "reserved bits and opcodes are refused" {
+    let r = FrameReader.new(.Client)
+    for b0 in [0xc1u8, 0xa1, 0x91] {
+        let input: Vec<u8> = [b0, 0x00]
+        assert ws_refusal(r, input) == "WebSocketError.Protocol { reason: reserved bits are set }"
+    }
+    for op in [3u8, 4, 5, 6, 7, 11, 12, 13, 14, 15] {
+        let input: Vec<u8> = [0x80 | op, 0x00]
+        assert ws_refusal(r, input) == "WebSocketError.Protocol { reason: reserved opcode }"
+    }
+}
+
+test "a server refuses unmasked frames unless told to take them, and a client refuses masked ones" {
+    let plain = ws_frame(true, .Text, b"hi", .None)
+    assert ws_refusal(FrameReader.new(.Server), plain) == "WebSocketError.Protocol { reason: unmasked frame from a client }"
+    let lax = FrameReader { role: .Server, accept_unmasked_frames: true }
+    assert ws_decode(lax, plain, true)? == [Message.text("hi")]
+    let masked = ws_frame(true, .Text, b"hi", .Some([9, 8, 7, 6]))
+    assert ws_refusal(FrameReader.new(.Client), masked) == "WebSocketError.Protocol { reason: masked frame from a server }"
+}
+
+test "control frames: at most 125 bytes, never fragmented, allowed between fragments" {
+    let r = FrameReader.new(.Client)
+    let long: Vec<u8> = [0u8 for _ in 0..126]
+    assert ws_refusal(r, ws_frame(true, .Ping, long, .None)) == "WebSocketError.Protocol { reason: control frame payload over 125 bytes }"
+    assert ws_refusal(r, ws_frame(false, .Ping, b"x", .None)) == "WebSocketError.Protocol { reason: fragmented control frame }"
+    let input = ws_frame(false, .Text, b"He", .None)
+    input.append_move(ws_frame(true, .Ping, b"p", .None))
+    input.append_move(ws_frame(false, .Continuation, b"ll", .None))
+    input.append_move(ws_frame(true, .Close, [], .None))
+    input.append_move(ws_frame(true, .Continuation, b"o", .None))
+    assert ws_decode_both(.Client, input)? == [
+        Message.Ping { bytes: b"p".to_vec() },
+        Message.Close { frame: .None },
+        Message.text("Hello"),
+    ]
+    let out = std.bytes.Bytes.new()
+    let too_long = Message.Ping { bytes: long.clone() }
+    assert (try write_message(mut out, too_long, .None)) is .Err(_)
+}
+
+test "fragments must start with a data frame and finish before the next message" {
+    let r = FrameReader.new(.Client)
+    assert ws_refusal(r, ws_frame(true, .Continuation, b"x", .None)) == "WebSocketError.Protocol { reason: continuation frame without a message }"
+    let input = ws_frame(false, .Text, b"a", .None)
+    input.append_move(ws_frame(true, .Binary, b"b", .None))
+    assert ws_refusal(r, input) == "WebSocketError.Protocol { reason: new message before the last one ended }"
+}
+
+test "UTF-8 is checked over the whole text message" {
+    let r = FrameReader.new(.Client)
+    // "é€" split inside both characters.
+    let text = "é€"
+    let b = std.bytes.of_str(text)
+    let input = ws_frame(false, .Text, b[0..1], .None)
+    input.append_move(ws_frame(false, .Continuation, b[1..3], .None))
+    input.append_move(ws_frame(true, .Continuation, b[3..5], .None))
+    assert ws_decode_both(.Client, input)? == [Message.text("é€")]
+    let bad = ws_frame(false, .Text, b[0..1], .None)
+    bad.append_move(ws_frame(true, .Continuation, b[2..5], .None))
+    assert ws_refusal(r, bad) == "WebSocketError.InvalidUtf8"
+    let lone: Vec<u8> = [0xff]
+    assert ws_refusal(r, ws_frame(true, .Text, lone, .None)) == "WebSocketError.InvalidUtf8"
+}
+
+test "close frames: code and reason, an empty one, and malformed ones" {
+    let out = std.bytes.Bytes.new()
+    write_message(mut out, Message.Close { frame: .Some(CloseFrame { code: 1001, reason: "bye" }) }, .None)?
+    assert ws_decode_both(.Client, out.view_of())? == [Message.Close { frame: .Some(CloseFrame { code: 1001, reason: "bye" }) }]
+    assert ws_decode_both(.Client, ws_frame(true, .Close, [], .None))? == [Message.Close { frame: .None }]
+    let r = FrameReader.new(.Client)
+    assert ws_refusal(r, ws_frame(true, .Close, [3], .None)) == "WebSocketError.Protocol { reason: close frame with a one-byte payload }"
+    let bad: Vec<u8> = [0x03, 0xe8, 0xff]
+    assert ws_refusal(r, ws_frame(true, .Close, bad, .None)) == "WebSocketError.InvalidUtf8"
+    let long_reason = ""
+    for _ in 0..124 { long_reason.push("x") }
+    out.clear()
+    assert (try write_message(mut out, .Close { frame: .Some(CloseFrame { code: 1000, reason: long_reason }) }, .None)) is .Err(_)
+}
+
+test "close codes a peer may send" {
+    for code in [1000u16, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 1012, 1013, 1014, 3000, 3999, 4000, 4999] {
+        assert CloseFrame.is_allowed(code)
+    }
+    for code in [0u16, 999, 1004, 1005, 1006, 1015, 1016, 1100, 2000, 2999, 5000, 65535] {
+        assert !CloseFrame.is_allowed(code)
+    }
+}
+
+/// A random text of `n` characters, some of them several bytes long.
+priv fn ws_random_text(mut rng: std.rand.Rng, n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push(["a", "Z", " ", "é", "€", "😀"][rng.below(6)])
+    }
+    s
+}
+
+test "random messages, fragmented and masked by a client, come out whole on a server" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let wire = std.bytes.Bytes.new()
+    let expected: Vec<Message> = []
+    for _ in 0..40 {
+        let size = match rng.below(8) {
+            0 => 0,
+            1 => 125,
+            2 => 126,
+            3 => 65_536,
+            _ => rng.below(300),
+        }
+        let kind = rng.below(5)
+        let mask: [u8; 4] = [rng.below(256).to_u8(), rng.below(256).to_u8(), rng.below(256).to_u8(), rng.below(256).to_u8()]
+        if kind >= 3 {
+            let payload: Vec<u8> = [rng.below(256).to_u8() for _ in 0..rng.below(126)]
+            let m = if kind == 3 { Message.Ping { bytes: payload } } else { Message.Pong { bytes: payload } }
+            write_message(mut wire, m, .Some(mask))?
+            expected.push(m)
+            continue
+        }
+        let m = if kind == 0 { Message.Text { text: ws_random_text(mut rng, size) } } else {
+            Message.Binary { bytes: [rng.below(256).to_u8() for _ in 0..size] }
+        }
+        let opcode: Opcode = if kind == 0 { .Text } else { .Binary }
+        let payload: Vec<u8> = match m { .Text { text } => std.bytes.of_str(text), .Binary { bytes } => bytes.clone(), _ => [] }
+        // Cut the payload anywhere, inside characters too, with pings between the pieces.
+        let pings: Vec<Message> = []
+        let at: u64 = 0
+        let first = true
+        while true {
+            let left = payload.len() - at
+            let take = if left == 0 || rng.below(3) == 0 { left } else { 1 + rng.below(left) }
+            let fin = at + take == payload.len()
+            write_frame(mut wire, fin, if first { opcode } else { .Continuation }, payload.view_of()[at..at + take], .Some(mask))
+            first = false
+            at += take
+            if fin { break }
+            if rng.below(2) == 0 {
+                let ping = Message.Ping { bytes: [rng.below(256).to_u8()] }
+                write_message(mut wire, ping, .Some(mask))?
+                pings.push(ping)
+            }
+        }
+        for p in move pings { expected.push(p) }
+        expected.push(m)
+    }
+    // Feed the server in random pieces.
+    let r = FrameReader.new(.Server)
+    let buf = std.bytes.Bytes.new()
+    let got: Vec<Message> = []
+    let all = wire.view_of()
+    let fed: u64 = 0
+    while fed < all.len() {
+        let step = std.num.min(1 + rng.below(4_000), all.len() - fed)
+        buf.push_bytes(all[fed..fed + step])
+        fed += step
+        while true {
+            let d = r.read(buf.view_of())?
+            if d.used == 0 { break }
+            buf.consume(d.used)
+            if move d.message is .Some(m) { got.push(m) }
+        }
+    }
+    assert buf.is_empty()
+    assert got == expected
+}

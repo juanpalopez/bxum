@@ -1,0 +1,74 @@
+/// Extractors: types a handler takes, each read out of the request.
+namespace bxum
+
+/// A type that can be read out of a request. `@derive(bxum.FromRequest)` writes it for a struct of
+/// extractors ([[derive_from_request]]).
+@deriver(derive_from_request)
+pub trait FromRequest { fn from_request(mut req: Request) -> Self from {} fails { Rejection } }
+
+/// The whole request; the caller's is left empty.
+impl FromRequest for Request {
+    fn from_request(mut req: Request) -> Request fails { Rejection } {
+        std.mem.replace(mut req, Request { uri: req.uri.clone() })
+    }
+}
+
+impl FromRequest for Method {
+    fn from_request(mut req: Request) -> Method fails { Rejection } { req.method.clone() }
+}
+
+/// The target as this handler was routed by: inside [[Router.nest]] the prefix is gone. See
+/// [[OriginalUri]].
+impl FromRequest for Uri {
+    fn from_request(mut req: Request) -> Uri fails { Rejection } { req.uri.clone() }
+}
+
+impl FromRequest for Version {
+    fn from_request(mut req: Request) -> Version fails { Rejection } { req.version }
+}
+
+/// A copy of the request's header fields.
+impl FromRequest for HeaderMap {
+    fn from_request(mut req: Request) -> HeaderMap fails { Rejection } { req.headers.clone() }
+}
+
+impl FromRequest for () { fn from_request(mut _req: Request) -> () fails { Rejection } { () } }
+
+/// `.None` in place of a rejection. Prefer `Result<T, Rejection>` where the reason matters.
+impl<T: FromRequest> FromRequest for Option<T> {
+    fn from_request(mut req: Request) -> Option<T> fails { Rejection } {
+        match try T.from_request(mut req) { .Ok(v) => .Some(v), .Err(_) => .None }
+    }
+}
+
+/// Hands the rejection to the handler.
+impl<T: FromRequest> FromRequest for Result<T, Rejection> {
+    fn from_request(mut req: Request) -> Result<T, Rejection> fails { Rejection } { try T.from_request(mut req) }
+}
+
+impl<A: FromRequest, B: FromRequest> FromRequest for (A, B) {
+    fn from_request(mut req: Request) -> (A, B) fails { Rejection } {
+        let a = A.from_request(mut req)?
+        let b = B.from_request(mut req)?
+        (move a, move b)
+    }
+}
+
+impl<A: FromRequest, B: FromRequest, C: FromRequest> FromRequest for (A, B, C) {
+    fn from_request(mut req: Request) -> (A, B, C) fails { Rejection } {
+        let a = A.from_request(mut req)?
+        let b = B.from_request(mut req)?
+        let c = C.from_request(mut req)?
+        (move a, move b, move c)
+    }
+}
+
+impl<A: FromRequest, B: FromRequest, C: FromRequest, D: FromRequest> FromRequest for (A, B, C, D) {
+    fn from_request(mut req: Request) -> (A, B, C, D) fails { Rejection } {
+        let a = A.from_request(mut req)?
+        let b = B.from_request(mut req)?
+        let c = C.from_request(mut req)?
+        let d = D.from_request(mut req)?
+        (move a, move b, move c, move d)
+    }
+}

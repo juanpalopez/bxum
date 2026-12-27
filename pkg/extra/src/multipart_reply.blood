@@ -1,0 +1,158 @@
+/// Multipart response bodies: `multipart/form-data` forms and `multipart/byteranges`.
+///
+/// The boundary is derived from the parts with BLAKE3, so building a response stays pure, and it
+/// is checked against every part: a boundary never occurs in the data it separates.
+namespace bxum.extra
+
+/// One field of a [[MultipartForm]] (RFC 7578).
+@derive(Eq, Show)
+pub struct FormPart {
+    priv name: str,
+    priv filename: Option<str> = .None,
+    priv content_type: str,
+    priv contents: Vec<u8>,
+}
+
+/// A text field, sent as `text/plain; charset=utf-8`.
+pub fn FormPart.text(name: str, contents: str) -> FormPart {
+    FormPart { name: name.clone(), content_type: "text/plain; charset=utf-8", contents: std.bytes.of_str(contents) }
+}
+
+/// A file field, sent as `application/octet-stream`.
+pub fn FormPart.file(name: str, filename: str, move contents: Vec<u8>) -> FormPart {
+    FormPart { name: name.clone(), filename: .Some(filename.clone()), content_type: "application/octet-stream", contents }
+}
+
+/// A field with a content type of the caller's, which must look like `type/subtype` with optional
+/// parameters, and no control characters.
+pub fn FormPart.raw(name: str, content_type: str, move contents: Vec<u8>, filename: Option<str>) -> FormPart fails { std.Malformed } {
+    if !replies_is_media_type(content_type) { fail std.Malformed { at: 0 } }
+    FormPart { name: name.clone(), filename: filename.clone(), content_type: content_type.clone(), contents }
+}
+
+/// `type/subtype`, each a token, then anything a header value may hold.
+priv fn replies_is_media_type(text: str) -> bool {
+    let slash = std.bytes.find_byte(text, 0, text.len(), '/')
+    let end = std.bytes.find_byte(text, 0, text.len(), ';')
+    slash > 0 && slash < end && slash + 1 < end
+        && bxum.is_field_name(text[0..slash]) && bxum.is_field_name(std.text.trim_end_view(text[slash + 1..end]))
+        && bxum.is_field_value(text)
+}
+
+/// Whether `needle` occurs in any field of `p`.
+priv fn form_part_contains(p: FormPart, needle: [u8]) -> bool {
+    let in_file = if p.filename is .Some(f) { replies_has_bytes(f, needle) } else { false }
+    replies_has_bytes(p.name, needle) || replies_has_bytes(p.content_type, needle) || replies_has_bytes(p.contents, needle) || in_file
+}
+
+priv fn replies_has_bytes(hay: [u8], needle: [u8]) -> bool { std.bytes.find(hay, 0, hay.len(), needle) < hay.len() }
+
+/// A `multipart/form-data` body, as browsers send forms. A field name or file name with a line
+/// break answers 500.
+@derive(Eq, Show)
+pub struct MultipartForm { pub parts: Vec<FormPart> }
+
+impl bxum.IntoResponse for MultipartForm {
+    fn into_response(move x: MultipartForm) -> bxum.Response {
+        let digest = std.hash.Blake3.new()
+        for p in x.parts {
+            digest.update(p.name)
+            digest.update(p.content_type)
+            digest.update(p.contents)
+        }
+        let .Some(boundary) = reply_form_boundary(digest, x.parts) else {
+            return bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, "Unable to generate multipart boundary"))
+        }
+        let size: u64 = boundary.len() + 4
+        for p in x.parts { size = size.saturating_add(p.contents.len()).saturating_add(boundary.len() + 120) }
+        let body = std.bytes.Bytes.with_capacity(size)
+        for p in x.parts {
+            let bad_file = if p.filename is .Some(f) { replies_has_line_break(f) } else { false }
+            if replies_has_line_break(p.name) || bad_file {
+                return bxum.IntoResponse.into_response((bxum.StatusCode.InternalServerError, "Invalid multipart field name or filename"))
+            }
+            let disposition = ContentDisposition { kind: .FormData, name: .Some(p.name.clone()), filename: p.filename.clone() }
+            push_reply_part_head(mut body, boundary, [("Content-Disposition", disposition.value()), ("Content-Type", p.content_type.clone())])
+            body.push_bytes(p.contents)
+            body.push_str("\r\n")
+        }
+        body.push_str("--${boundary}--")
+        bxum.Response.of(body.into_vec(), "multipart/form-data; boundary=${boundary}")
+    }
+}
+
+/// One satisfiable range of a [[ByteRanges]] body: `bytes` starts at offset `from` of the whole.
+@derive(Eq, Show)
+pub struct ByteRangePart { pub from: u64, pub bytes: Vec<u8> }
+
+/// A `206 Partial Content` answer with several ranges of one representation of `total` bytes, as
+/// `multipart/byteranges` (RFC 9110 section 14.6). [[bxum.layers.file_response]] makes one for a `range`
+/// header that asks for more than one range.
+@derive(Eq, Show)
+pub struct ByteRanges { pub content_type: str, pub total: u64, pub ranges: Vec<ByteRangePart> }
+
+impl bxum.IntoResponse for ByteRanges {
+    fn into_response(move x: ByteRanges) -> bxum.Response {
+        if !bxum.is_field_value(x.content_type) { return bxum.Response.new(.InternalServerError) }
+        let digest = std.hash.Blake3.new()
+        for r in x.ranges { digest.update(r.bytes) }
+        let found: Option<str> = .None
+        for attempt in 0..REPLY_BOUNDARY_ATTEMPTS {
+            let b = reply_boundary_candidate(digest, attempt)
+            if !x.ranges.any({ r => replies_has_bytes(r.bytes, b) }) { found = .Some(b); break }
+        }
+        let .Some(boundary) = found else { return bxum.Response.new(.InternalServerError) }
+        let body = std.bytes.Bytes.new()
+        for r in x.ranges {
+            if r.bytes.is_empty() { continue }
+            let last = r.from.saturating_add(r.bytes.len() - 1)
+            push_reply_part_head(mut body, boundary, [("Content-Type", x.content_type.clone()), ("Content-Range", "bytes ${r.from}-${last}/${x.total}")])
+            body.push_bytes(r.bytes)
+            body.push_str("\r\n")
+        }
+        body.push_str("--${boundary}--\r\n")
+        let res = bxum.Response.of(body.into_vec(), "multipart/byteranges; boundary=${boundary}")
+        res.status = .PartialContent
+        res.headers.append("accept-ranges", "bytes")
+        res
+    }
+}
+
+/// The opening boundary of a part, its header lines and the blank line after them.
+priv fn push_reply_part_head(mut body: std.bytes.Bytes, boundary: str, fields: [(str, str)]) {
+    body.push_str("--")
+    body.push_str(boundary)
+    body.push_str("\r\n")
+    for (name, value) in fields {
+        body.push_str(name)
+        body.push_str(": ")
+        body.push_str(value)
+        body.push_str("\r\n")
+    }
+    body.push_str("\r\n")
+}
+
+/// How many boundaries a body tries before it gives up.
+priv const REPLY_BOUNDARY_ATTEMPTS: u64 = 16
+
+/// The first boundary derived from `digest` that occurs in none of `parts`.
+priv fn reply_form_boundary(digest: std.hash.Blake3, parts: [FormPart]) -> Option<str> {
+    for attempt in 0..REPLY_BOUNDARY_ATTEMPTS {
+        let b = reply_boundary_candidate(digest, attempt)
+        if !parts.any({ p => form_part_contains(p, b) }) { return .Some(b) }
+    }
+    .None
+}
+
+/// Boundary number `attempt` for a body whose parts went into `digest`.
+priv fn reply_boundary_candidate(digest: std.hash.Blake3, attempt: u64) -> str {
+    let h = digest
+    h.update([attempt.to_u8()])
+    let sum = h.finish()
+    "bxum-${std.enc.hex_str(sum[0..16])}"
+}
+
+/// Whether `text` has a CR or LF, which no header line may hold.
+priv fn replies_has_line_break(text: [u8]) -> bool {
+    std.bytes.find_byte(text, 0, text.len(), '\r') < text.len() || std.bytes.find_byte(text, 0, text.len(), '\n') < text.len()
+}

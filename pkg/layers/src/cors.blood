@@ -1,0 +1,123 @@
+/// Cross-origin resource sharing, as tower-http's `CorsLayer` does it.
+namespace bxum.layers
+
+/// Which origins may read the responses.
+@derive(Eq, Show)
+pub enum CorsOrigin {
+    /// The request's origin when it is one of these; none by default.
+    List { origins: Vec<str> },
+    /// `*`.
+    Any,
+    /// This value, whatever the request's origin.
+    Exact { origin: str },
+    /// The request's origin, whatever it is.
+    Mirror,
+}
+
+/// Which methods a preflight allows.
+@derive(Copy, Eq)
+pub enum CorsMethods { Unset, Any, List { methods: bxum.MethodFilter }, Mirror }
+
+/// Which request headers a preflight allows; `Mirror` echoes `access-control-request-headers`.
+@derive(Eq, Show)
+pub enum CorsHeaders { Unset, Any, List { names: Vec<str> }, Mirror }
+
+/// Which response headers the browser shows to the page.
+@derive(Eq, Show)
+pub enum CorsExpose { Unset, Any, List { names: Vec<str> } }
+
+/// What [[cors]] allows. The defaults allow nothing; set the fields with
+/// `bxum.layers.Cors { allow_origin: .Any, ..bxum.layers.Cors.new() }`.
+@derive(Eq)
+pub struct Cors {
+    pub allow_origin: CorsOrigin = .List { origins: [] },
+    pub allow_methods: CorsMethods = .Unset,
+    pub allow_headers: CorsHeaders = .Unset,
+    /// `access-control-allow-credentials: true`. It cannot go with any `*`.
+    pub allow_credentials: bool = false,
+    pub expose_headers: CorsExpose = .Unset,
+    /// Seconds a preflight answer may be cached.
+    pub max_age: Option<u64> = .None,
+    /// The request headers the answer depends on, sent as `vary`.
+    pub vary: Vec<str> = ["origin", "access-control-request-method", "access-control-request-headers"],
+}
+
+pub fn Cors.new() -> Cors { Cors {} }
+
+/// Any origin, method and header, and every response header exposed: for public APIs.
+pub fn Cors.permissive() -> Cors {
+    Cors { allow_origin: .Any, allow_methods: .Any, allow_headers: .Any, expose_headers: .Any }
+}
+
+/// Mirrors the request's origin, method and headers, with credentials: allows every site to act
+/// as the user, so only for development.
+pub fn Cors.very_permissive() -> Cors {
+    Cors { allow_origin: .Mirror, allow_methods: .Mirror, allow_headers: .Mirror, allow_credentials: true }
+}
+
+/// Why `c` cannot be used, or `.None`.
+priv fn Cors.problem(c: Cors) -> Option<str> {
+    if c.allow_origin is .List { origins } && origins.contains("*") {
+        return .Some("Wildcard origin (`*`) cannot be passed to `CorsOrigin.List`. Use `CorsOrigin.Any` instead")
+    }
+    if !c.allow_credentials { return .None }
+    let what = if c.allow_headers is .Any {
+        "Access-Control-Allow-Headers"
+    } else if c.allow_methods is .Any {
+        "Access-Control-Allow-Methods"
+    } else if c.allow_origin is .Any {
+        "Access-Control-Allow-Origin"
+    } else if c.expose_headers is .Any {
+        "Access-Control-Expose-Headers"
+    } else {
+        return .None
+    }
+    .Some("Invalid CORS configuration: Cannot combine `Access-Control-Allow-Credentials: true` with `$what: *`")
+}
+
+/// Answers cross-origin requests to `routes` by `options`. A preflight (any `OPTIONS` request) is
+/// answered here, also where no route takes `OPTIONS`: it never reaches a handler. Options that
+/// allow `*` with credentials make [[bxum.RouteTable.build]] fail.
+pub fn cors(mut r: bxum.Router, options: Cors, routes: (mut bxum.Router) -> ()) {
+    if options.problem() is .Some(reason) { r.refuse(reason) }
+    r.layer_with(options, cors_layer, routes)
+}
+
+priv fn cors_layer(c: Cors, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response {
+    let origin = req.headers.get("origin")
+    let h = bxum.HeaderMap.new()
+    if c.allow_credentials { h.append("access-control-allow-credentials", "true") }
+    if !c.vary.is_empty() { h.append("vary", std.text.join(c.vary, ", ")) }
+    match c.allow_origin {
+        .Any => h.append("access-control-allow-origin", "*"),
+        .Exact { origin: o } => h.append("access-control-allow-origin", o),
+        .List { origins } => if origin is .Some(o) && origins.contains(o) { h.append("access-control-allow-origin", o.to_owned()) },
+        .Mirror => if origin is .Some(o) { h.append("access-control-allow-origin", o.to_owned()) },
+    }
+    if req.method is .Options {
+        match c.allow_methods {
+            .Unset => {},
+            .Any => h.append("access-control-allow-methods", "*"),
+            .List { methods } => h.append("access-control-allow-methods", methods.allow()),
+            .Mirror => if req.headers.get("access-control-request-method") is .Some(m) { h.append("access-control-allow-methods", m.to_owned()) },
+        }
+        match c.allow_headers {
+            .Unset => {},
+            .Any => h.append("access-control-allow-headers", "*"),
+            .List { names } => if !names.is_empty() { h.append("access-control-allow-headers", std.text.join(names, ",")) },
+            .Mirror => if req.headers.get("access-control-request-headers") is .Some(v) { h.append("access-control-allow-headers", v.to_owned()) },
+        }
+        if c.max_age is .Some(n) { h.append("access-control-max-age", "$n") }
+        return bxum.Response { headers: h }
+    }
+    match c.expose_headers {
+        .Unset => {},
+        .Any => h.append("access-control-expose-headers", "*"),
+        .List { names } => if !names.is_empty() { h.append("access-control-expose-headers", std.text.join(names, ",")) },
+    }
+    let res = next(mut req)
+    // `vary` joins what the handler set; the others replace it.
+    for f in h.fields() { if f.name != "vary" { res.headers.remove(f.name) } }
+    for f in h.fields() { res.headers.append(f.name, f.value) }
+    res
+}

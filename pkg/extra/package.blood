@@ -1,0 +1,11 @@
+/// `bxum.extra`: cookies, typed headers, typed paths and other extras. axum-extra's place.
+Package {
+    name: "bxum.extra"
+    version: "0.2.0"
+    src: "src"
+    caps: [.Fs, .Net, .Random, .Scheduler]
+    test_caps: [.Net, .Random]
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+    ]
+}

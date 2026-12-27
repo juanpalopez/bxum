@@ -1,0 +1,111 @@
+/// Chunked bodies (RFC 9112 section 7.1), decoded without I/O.
+namespace bxum
+
+/// How a request body is framed.
+@derive(Copy, Eq, Show)
+pub enum BodyFraming { Empty, Length { len: u64 }, Chunked }
+
+/// Why a request body could not be read.
+@derive(Copy, Eq, Show)
+pub enum BodyError {
+    /// The body grew past the route's limit.
+    TooLarge,
+    Malformed,
+}
+
+@derive(Copy, Eq, Show)
+priv enum ChunkState { Size, SizeWs, Ext, SizeLf, Data, DataCr, DataLf, TrailerStart, Trailer, TrailerLf, EndLf, Done }
+
+/// Bytes of chunk extensions and trailer fields a body may carry; both are dropped.
+priv const CHUNK_META_LIMIT: u64 = 16_384
+
+/// Decodes a chunked body (RFC 9112 section 7.1) as it arrives, a byte at a time if need be.
+/// Extensions and trailers are checked and dropped.
+@derive(Copy, Eq, Show)
+pub struct ChunkDecoder {
+    priv state: ChunkState = .Size,
+    /// The size of the current chunk while its line is read, then what is left of its data.
+    priv size: u64 = 0,
+    priv digits: u64 = 0,
+    priv meta: u64 = 0,
+}
+
+pub fn ChunkDecoder.new() -> ChunkDecoder { ChunkDecoder {} }
+
+/// Whether the body ended.
+pub fn ChunkDecoder.is_done(d: ChunkDecoder) -> bool { d.state is .Done }
+
+/// Decodes from `input`, appending data to `out`, and answers how many bytes of `input` it took:
+/// all of them, unless the body ended. Fails `TooLarge` as soon as a chunk would take `out` past
+/// `limit`.
+pub fn ChunkDecoder.feed(mut d: ChunkDecoder, input: [u8], mut out: std.bytes.Bytes, limit: u64) -> u64 fails { BodyError } {
+    let at: u64 = 0
+    while at < input.len() && !(d.state is .Done) {
+        if d.state is .Data {
+            let n = std.num.min(d.size, input.len() - at)
+            out.push_bytes(input[at..at + n])
+            d.size -= n
+            at += n
+            if d.size == 0 { d.state = .DataCr }
+            continue
+        }
+        let b = input[at]
+        at += 1
+        d.state = match d.state {
+            .Size => {
+                let digit = hex_digit(b)
+                if digit is .Some(v) {
+                    if d.digits == 16 { fail .Malformed }
+                    d.size = d.size * 16 + v
+                    d.digits += 1
+                    ChunkState.Size
+                } else if d.digits == 0 {
+                    fail .Malformed
+                } else if b == '\r' {
+                    ChunkState.SizeLf
+                } else if b == ';' {
+                    ChunkState.Ext
+                } else if (b == ' ' || b == '\t') {
+                    ChunkState.SizeWs
+                } else {
+                    fail .Malformed
+                }
+            },
+            .SizeWs => if (b == ' ' || b == '\t') { ChunkState.SizeWs } else if b == ';' { ChunkState.Ext } else { fail .Malformed },
+            .Ext => {
+                d.meta += 1
+                if d.meta > CHUNK_META_LIMIT { fail .Malformed }
+                if b == '\r' { ChunkState.SizeLf } else if (b < ' ' && b != '\t') || b == 127 { fail .Malformed } else { ChunkState.Ext }
+            },
+            .SizeLf => {
+                if b != '\n' { fail .Malformed }
+                if d.size > limit.saturating_sub(out.len()) { fail .TooLarge }
+                d.digits = 0
+                if d.size == 0 { ChunkState.TrailerStart } else { ChunkState.Data }
+            },
+            .DataCr => if b == '\r' { ChunkState.DataLf } else { fail .Malformed },
+            .DataLf => if b == '\n' { ChunkState.Size } else { fail .Malformed },
+            .TrailerStart => if b == '\r' { ChunkState.EndLf } else { d.trailer_byte(b)? },
+            .Trailer => d.trailer_byte(b)?,
+            .TrailerLf => if b == '\n' { ChunkState.TrailerStart } else { fail .Malformed },
+            .EndLf => if b == '\n' { ChunkState.Done } else { fail .Malformed },
+            .Data | .Done => d.state,
+        }
+    }
+    at
+}
+
+priv fn ChunkDecoder.trailer_byte(mut d: ChunkDecoder, b: u8) -> ChunkState fails { BodyError } {
+    d.meta += 1
+    if d.meta > CHUNK_META_LIMIT { fail .Malformed }
+    if b == '\r' { return .TrailerLf }
+    if (b < ' ' && b != '\t') || b == 127 { fail .Malformed }
+    .Trailer
+}
+
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u64()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u64() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u64() + 10) }
+    .None
+}

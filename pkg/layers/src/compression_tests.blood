@@ -1,0 +1,114 @@
+namespace bxum.layers
+
+priv fn squash_text() -> str {
+    let s = ""
+    for i in 0..40 { s.push("line $i of a body that compresses well; ") }
+    s
+}
+
+priv fn squash_body(req: bxum.Request) -> str {
+    match req.body { .Ready { bytes } => std.text.from_utf8_lossy(bytes), _ => "no body" }
+}
+
+priv fn squash_app(mut r: bxum.Router) needs { std.sys.Net } {
+    compression(mut r, Compression {}, { mut r =>
+        r.on0(bxum.MethodFilter.GET, "/text", { =>
+            bxum.Response.of(std.bytes.of_str(squash_text()), "text/plain").with_header("etag", "\"v1\"").with_header("content-length", "9999")
+        })
+        r.on0(bxum.MethodFilter.GET, "/small", { => "tiny" })
+        r.on0(bxum.MethodFilter.GET, "/png", { => bxum.Response.of(std.bytes.of_str(squash_text()), "image/png") })
+        r.on0(bxum.MethodFilter.GET, "/svg", { => bxum.Response.of(std.bytes.of_str(squash_text()), "image/svg+xml") })
+        r.on0(bxum.MethodFilter.GET, "/encoded", { => bxum.Response.of(std.bytes.of_str(squash_text()), "text/plain").with_header("content-encoding", "br") })
+        r.on0(bxum.MethodFilter.GET, "/file", { => bxum.Response { body: .File { path: "/etc/hostname", from: 0, len: 100 } } })
+        r.stream(bxum.MethodFilter.GET, "/stream", { (_: ()) -> bxum.Response => bxum.Response.new(.Ok) }, { _, mut w =>
+            let _ = w.write(std.bytes.of_str(squash_text()))
+        })
+    })
+    request_decompression(mut r, RequestDecompression { limit: 1_048_576 }, { mut r =>
+        r.on(bxum.MethodFilter.POST, "/upload", squash_body)
+    })
+}
+
+priv fn squash_get(path: str, accept: str) -> bxum.Response needs { std.sys.Net } fails { bxum.RouteError } {
+    let req = bxum.Request.new(.Get, path)
+    if !accept.is_empty() { req = req.with_header("accept-encoding", accept) }
+    bxum.oneshot(move req, { mut r => squash_app(mut r) })?
+}
+
+test "gzip by accept-encoding, with vary and a weak etag" {
+    provide { std.sys.Net.Live } {
+        let res = squash_get("/text", "gzip")?
+        assert res.headers.get("content-encoding") == .Some("gzip")
+        assert res.headers.get("vary") == .Some("accept-encoding")
+        assert res.headers.get("etag") == .Some("W/\"v1\"")
+        assert res.headers.get("content-length") is .None
+        assert res.bytes().len() < squash_text().len()
+        assert std.text.from_utf8_lossy(std.compress.gzip.decompress(res.bytes(), 1_000_000)?) == squash_text()
+    }
+}
+
+test "q-values pick the coding" {
+    provide { std.sys.Net.Live } {
+        let res = squash_get("/text", "gzip;q=0, deflate")?
+        assert res.headers.get("content-encoding") == .Some("deflate")
+        assert std.text.from_utf8_lossy(std.compress.deflate.inflate_zlib(res.bytes(), std.compress.deflate.Options {})?) == squash_text()
+        let res = squash_get("/text", "gzip;q=0")?
+        assert res.headers.get("content-encoding") is .None
+        assert res.headers.get("vary") == .Some("accept-encoding")
+        assert res.text() == squash_text()
+        assert squash_get("/text", "zstd;q=0.5, gzip;q=0.8")?.headers.get("content-encoding") == .Some("gzip")
+        assert squash_get("/text", "gzip;q=0.5, zstd;q=0.500")?.headers.get("content-encoding") == .Some("zstd")
+        assert squash_get("/text", "deflate, gzip")?.headers.get("content-encoding") == .Some("gzip")
+        assert squash_get("/text", "identity, gzip;q=0.9")?.headers.get("content-encoding") is .None
+        assert squash_get("/text", "gzip;q=2, deflate;q=0.1")?.headers.get("content-encoding") == .Some("deflate")
+        assert squash_get("/text", "br, *")?.headers.get("content-encoding") is .None
+        assert squash_get("/text", "")?.headers.get("content-encoding") is .None
+        let res = squash_get("/text", "ZSTD")?
+        assert res.headers.get("content-encoding") == .Some("zstd")
+        assert std.text.from_utf8_lossy(std.compress.zstd.decompress(res.bytes(), 1_000_000)?) == squash_text()
+    }
+}
+
+test "small, image, encoded, file and stream bodies are left alone" {
+    provide { std.sys.Net.Live } {
+        for path in ["/small", "/png", "/encoded", "/file", "/stream"] {
+            let res = squash_get(path, "gzip")?
+            assert res.headers.get("content-encoding") != .Some("gzip")
+            assert res.headers.get("vary") is .None
+        }
+        assert squash_get("/stream", "gzip")?.text() == squash_text()
+        assert squash_get("/svg", "gzip")?.headers.get("content-encoding") == .Some("gzip")
+    }
+}
+
+priv fn squash_post(encoding: str, body: [u8]) -> bxum.Response needs { std.sys.Net } fails { bxum.RouteError } {
+    let req = bxum.Request.new(.Post, "/upload").with_header("content-encoding", encoding).with_body(body)
+    bxum.oneshot(move req, { mut r => squash_app(mut r) })?
+}
+
+test "request bodies are decompressed" {
+    provide { std.sys.Net.Live } {
+        let plain = std.bytes.of_str(squash_text())
+        assert squash_post("gzip", std.compress.gzip.compress(plain))?.text() == squash_text()
+        assert squash_post("deflate", std.compress.deflate.deflate_zlib(plain))?.text() == squash_text()
+        assert squash_post("zstd", std.compress.zstd.compress(plain))?.text() == squash_text()
+        let both = std.compress.zstd.compress(std.compress.gzip.compress(plain))
+        assert squash_post("gzip, zstd", both)?.text() == squash_text()
+        assert squash_post("identity", plain)?.text() == squash_text()
+    }
+}
+
+test "a gzip bomb gets 413, unknown codings 415, broken bodies 400" {
+    provide { std.sys.Net.Live } {
+        let zeros = Vec.filled(8_388_608, 0u8)
+        let bomb = std.compress.gzip.compress(zeros)
+        assert bomb.len() < 100_000
+        let res = squash_post("gzip", bomb)?
+        assert res.status == .PayloadTooLarge
+        let res = squash_post("br", b"whatever")?
+        assert res.status == .UnsupportedMediaType
+        assert res.headers.get("accept-encoding") == .Some("gzip,deflate,zstd,identity")
+        assert squash_post("gzip", b"not gzip at all")?.status == .BadRequest
+        assert squash_post("zstd", b"\x28\xb5\x2f\xfd broken")?.status == .BadRequest
+    }
+}

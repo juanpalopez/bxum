@@ -1,0 +1,428 @@
+namespace bxum.ws
+
+/// A client's handshake for `target`, offering the subprotocols of axum's echo test.
+priv fn ws_request(target: str) -> bxum.Request {
+    bxum.Request.new(.Get, target)
+        .with_header("upgrade", "websocket")
+        .with_header("connection", "Upgrade")
+        .with_header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .with_header("sec-websocket-version", "13")
+        .with_header("sec-websocket-protocol", "echo3, echo")
+}
+
+/// `messages` as a client sends them: masked.
+priv fn ws_masked(messages: [Message]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for m in messages { write_message(mut out, m, .Some([1, 2, 3, 4])) ?? () }
+    out.into_vec()
+}
+
+/// The frames a server sent, as messages.
+priv fn ws_sent(res: bxum.Response) -> Vec<Message> {
+    let r = FrameReader.new(.Client)
+    let input = res.bytes()
+    let out: Vec<Message> = []
+    let at: u64 = 0
+    while at < input.len() {
+        let d = r.read(input[at..]) ?? Decoded {}
+        if d.used == 0 { break }
+        at += d.used
+        if move d.message is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+priv fn ws_close(code: u16) -> Message { .Close { frame: .Some(CloseFrame { code }) } }
+
+/// axum's echo app: text, binary and close frames go back; pings are answered by the socket.
+/// A handler that sees the wrong subprotocol closes with 4000.
+priv fn ws_echo(mut ws: WebSocket) needs { std.sys.Net } {
+    if ws.protocol() != .Some("echo") {
+        let _ = try ws.close(.Some(CloseFrame { code: 4000 }))
+        return
+    }
+    while true {
+        let .Some(m) = (ws.recv() ?? .None) else { break }
+        match m {
+            .Text { .. } | .Binary { .. } | .Close { .. } => if (try ws.send(m)) is .Err(_) { break },
+            .Ping { .. } | .Pong { .. } => {},
+        }
+    }
+}
+
+/// Routes for the tests: `/echo`, and handlers that report what the socket did as text messages.
+priv fn ws_app(mut r: bxum.Router) needs { std.sys.Net, std.sys.Poll } {
+    websocket(mut r, "/echo", WebSocketOptions { protocols: ["echo2", "echo"] }, { (_u: (), mut ws: WebSocket) -> () => ws_echo(mut ws) })
+    websocket(mut r, "/plain", WebSocketOptions {}, { (_u: (), mut ws: WebSocket) -> () => ws_echo(mut ws) })
+    websocket(mut r, "/small", WebSocketOptions { protocols: ["echo"], max_message_size: 4, accept_unmasked_frames: true }, { (_u: (), mut ws: WebSocket) -> () =>
+        ws_echo(mut ws)
+    })
+    websocket(mut r, "/hello", WebSocketOptions {}, { (req: bxum.Request, mut ws: WebSocket) -> () =>
+        let _ = try ws.send(Message.text("hello ${req.uri.path}"))
+    })
+    websocket(mut r, "/report", WebSocketOptions {}, { (_u: (), mut ws: WebSocket) -> () =>
+        let report = match try ws.recv() { .Ok(m) => "$m", .Err(e) => "$e" }
+        let _ = try ws.send(Message.text(report))
+    })
+    websocket(mut r, "/bye", WebSocketOptions {}, { (_u: (), mut ws: WebSocket) -> () =>
+        let _ = try ws.close(.Some(CloseFrame { code: 1000, reason: "bye" }))
+        let seen = ""
+        while true {
+            match try ws.recv() {
+                .Ok(.Some(m)) => { seen.push("$m;") },
+                .Ok(.None) => { seen.push("none"); break },
+                .Err(e) => { seen.push("$e"); break },
+            }
+        }
+        // Nothing can be sent after the close frame, so the report is the send's error.
+        let sent = try ws.send(Message.text(seen))
+        assert seen == "Message.Text { text: still here };Message.Close { frame: Option.Some { value: CloseFrame { code: 1000, reason:  } } };none"
+        assert sent is .Err(.AlreadyClosed)
+    })
+    websocket(mut r, "/timeout", WebSocketOptions {}, { (_u: (), mut ws: WebSocket) -> () =>
+        let first = try ws.recv_timeout(1_000_000)
+        let _ = try ws.send(Message.text(match first { .Ok(t) => "$t", .Err(e) => "$e" }))
+    })
+}
+
+priv fn ws_call(move req: bxum.Request, inbox: [Message]) -> bxum.Response needs { std.sys.Net, std.sys.Poll } {
+    bxum.oneshot_with(move req, ws_masked(inbox), { mut r => ws_app(mut r) }) ?? bxum.Response.new(.InternalServerError)
+}
+
+test "the echo app: handshake, subprotocol, echo, automatic pong and the close handshake" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/echo"), [
+            Message.text("foobar"),
+            Message.Ping { bytes: b"ping".to_vec() },
+            Message.binary(b"bytes"),
+            ws_close(1000),
+        ])
+        assert res.status == .SwitchingProtocols
+        assert res.headers.get("upgrade") == .Some("websocket")
+        assert res.headers.get("connection") == .Some("upgrade")
+        assert res.headers.get("sec-websocket-accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert res.headers.get("sec-websocket-protocol") == .Some("echo")
+        assert ws_sent(res) == [
+            Message.text("foobar"),
+            Message.Pong { bytes: b"ping".to_vec() },
+            Message.binary(b"bytes"),
+            ws_close(1000),
+        ]
+    }
+}
+
+test "no subprotocol is chosen when the server speaks none the client offers" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/plain"), [ws_close(1001)])
+        assert res.status == .SwitchingProtocols
+        assert res.headers.get("sec-websocket-protocol") is .None
+        // The handler saw no protocol, so it closed with 4000 before reading the client's close.
+        assert ws_sent(res) == [ws_close(4000)]
+    }
+}
+
+test "a handler that returns without closing sends a normal close frame" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/hello?x=1"), [])
+        assert ws_sent(res) == [Message.text("hello /hello"), ws_close(1000)]
+    }
+}
+
+test "a close the server starts: messages still arrive until the peer's close, then nothing" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/bye"), [Message.text("still here"), ws_close(1000)])
+        assert ws_sent(res) == [Message.Close { frame: .Some(CloseFrame { code: 1000, reason: "bye" }) }]
+    }
+}
+
+test "protocol errors close the connection with their code and fail recv" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        // An unmasked frame from a client.
+        let plain = std.bytes.Bytes.new()
+        write_frame(mut plain, true, .Text, b"hi", .None)
+        let res = bxum.oneshot_with(ws_request("/report"), plain.view_of(), { mut r => ws_app(mut r) })?
+        assert ws_sent(res) == [ws_close(CloseFrame.PROTOCOL)]
+        // Text that is not UTF-8.
+        let bad = std.bytes.Bytes.new()
+        let lone: Vec<u8> = [0xff]
+        write_frame(mut bad, true, .Text, lone, .Some([5, 6, 7, 8]))
+        let res = bxum.oneshot_with(ws_request("/report"), bad.view_of(), { mut r => ws_app(mut r) })?
+        assert ws_sent(res) == [ws_close(CloseFrame.INVALID)]
+        // A message over the limit, from a client allowed to send unmasked frames.
+        let res = ws_call(move ws_request("/small"), [Message.text("12345")])
+        assert ws_sent(res) == [ws_close(CloseFrame.SIZE)]
+        let fits = std.bytes.Bytes.new()
+        write_frame(mut fits, true, .Text, b"1234", .None)
+        write_frame(mut fits, true, .Close, [], .None)
+        let res = bxum.oneshot_with(ws_request("/small"), fits.view_of(), { mut r => ws_app(mut r) })?
+        assert ws_sent(res) == [Message.text("1234"), Message.Close { frame: .None }]
+        // A peer that goes away without a close frame.
+        let res = ws_call(move ws_request("/report"), [])
+        assert ws_sent(res) == [
+            Message.text("WebSocketError.Protocol { reason: connection reset without closing handshake }"),
+            ws_close(1000),
+        ]
+    }
+}
+
+test "a close code a peer may not send is answered with a protocol error code" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/echo"), [ws_close(1005)])
+        assert ws_sent(res) == [Message.Close { frame: .Some(CloseFrame { code: 1002, reason: "Protocol violation" }) }]
+    }
+}
+
+test "recv_timeout gives a message that is there" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let res = ws_call(move ws_request("/timeout"), [Message.text("now")])
+        assert ws_sent(res) == [Message.text("RecvTimeout.Message { message: Message.Text { text: now } }"), ws_close(1000)]
+    }
+}
+
+priv fn ws_ask(move req: bxum.Request) -> str needs { std.sys.Net, std.sys.Poll } {
+    let res = ws_call(move req, [])
+    "${res.status.as_u16()} ${res.text()}"
+}
+
+test "handshake rejections, with axum's statuses and messages" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let post = ws_request("/plain")
+        post.method = .Post
+        assert ws_ask(move post) == "405 Request method must be `GET`"
+        let no_conn = ws_request("/plain")
+        no_conn.headers.remove("connection")
+        assert ws_ask(move no_conn) == "400 Connection header did not include 'upgrade'"
+        let wrong_conn = ws_request("/plain")
+        wrong_conn.headers.insert("connection", "upgrades")
+        assert ws_ask(move wrong_conn) == "400 Connection header did not include 'upgrade'"
+        let listed = ws_request("/plain")
+        listed.headers.insert("connection", "keep-alive, UPGRADE")
+        assert ws_ask(move listed).starts_with("101 ")
+        let no_upgrade = ws_request("/plain")
+        no_upgrade.headers.insert("upgrade", "h2c")
+        assert ws_ask(move no_upgrade) == "400 `Upgrade` header did not include 'websocket'"
+        let shouting = ws_request("/plain")
+        shouting.headers.insert("upgrade", "WebSocket")
+        assert ws_ask(move shouting).starts_with("101 ")
+        let no_key = ws_request("/plain")
+        no_key.headers.remove("sec-websocket-key")
+        assert ws_ask(move no_key) == "400 `Sec-WebSocket-Key` header missing"
+        for key in ["abc", "dGhlIHNhbXBsZSBub25jZQ", "dGhlIHNhbXBsZSBub25jZSE=", "AAAAAAAAAAAAAAAAAAAAAAAAAA=="] {
+            let bad_key = ws_request("/plain")
+            bad_key.headers.insert("sec-websocket-key", key)
+            assert ws_ask(move bad_key) == "400 `Sec-WebSocket-Key` header is not 16 bytes in base64"
+        }
+        let old = ws_request("/plain")
+        old.headers.insert("sec-websocket-version", "8")
+        assert ws_ask(move old) == "400 `Sec-WebSocket-Version` header did not include '13'"
+        let http10 = ws_request("/plain")
+        http10.version = .Http10
+        assert ws_ask(move http10) == "426 WebSocket request couldn't be upgraded since no upgrade state was present"
+    }
+}
+
+test "rejects HTTP/1.0 requests (axum's test): the extractor's rejection says why" {
+    provide { std.sys.Net.Live } {
+        let req = ws_request("/")
+        req.version = .Http10
+        let res = bxum.oneshot(move req, { mut r =>
+            r.on(bxum.MethodFilter.ANY, "/", { (ws: Result<WebSocketUpgrade, bxum.Rejection>) -> bxum.StatusCode =>
+                match ws {
+                    .Err(e) if e.kind == .NotUpgradable => .Ok,
+                    _ => .InternalServerError,
+                }
+            })
+        })?
+        assert res.status == .Ok
+    }
+}
+
+test "the upgrade extractor lists the offered subprotocols and picks the server's favourite" {
+    provide { std.sys.Net.Live } {
+        let req = ws_request("/").with_header("sec-websocket-protocol", " , chat ,superchat")
+        let res = bxum.oneshot(move req, { mut r =>
+            r.on(bxum.MethodFilter.GET, "/", { (ws: WebSocketUpgrade) -> str =>
+                "${std.text.join(ws.requested_protocols().to_vec(), ",")} ${ws.select_protocol(["superchat", "echo"]) ?? "-"}"
+            })
+        })?
+        assert res.text() == "echo3,echo,chat,superchat superchat"
+    }
+}
+
+test "recv_select takes an item another task sent" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let ch = std.sync.Channel.unbounded<str>()
+        let _ = ch.try_send("tick")
+        let res = bxum.oneshot_with(ws_request("/"), [], { mut r =>
+            websocket(mut r, "/", WebSocketOptions {}, { (_u: (), mut ws: WebSocket) -> () =>
+                let report = ch.with_receiver { rx =>
+                    match try ws.recv_select(rx, .Some(0)) {
+                        .Ok(.Item { item }) => "item $item",
+                        .Ok(.Timeout) => "timeout",
+                        .Ok(_) => "other",
+                        .Err(e) => "$e",
+                    }
+                }
+                let _ = try ws.send(Message.text(report))
+            })
+        }) ?? bxum.Response.new(.InternalServerError)
+        assert ws_sent(res) == [Message.text("item tick"), ws_close(1000)]
+        std.sync.Channel.release(move ch)
+    }
+}
+
+/// Serves one connection on `l` with `app`: reads the request head, answers it, and runs the
+/// streaming handler on the socket. Returns what went wrong, or "ok".
+priv fn ws_serve_one(l: std.os.Fd, app: (mut bxum.Router) -> ()) -> str needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(l) else { return "accept failed" }
+    let buf = std.bytes.Bytes.new()
+    let end = loop {
+        let at = std.bytes.find(buf, 0, buf.len(), "\r\n\r\n")
+        if at < buf.len() { break at }
+        if (std.sys.Net.recv_upto(fd, mut buf, 4096) ?? 0) == 0 {
+            std.sys.Net.close_quiet(move fd)
+            return "no request head"
+        }
+    }
+    let head = std.text.from_utf8_lossy(buf.view_range(0, end))
+    buf.consume(end + 4)
+    let lines = head.split("\r\n")
+    let parts = lines[0].split(" ")
+    let req = bxum.Request.new(bxum.Method.parse(parts[0]), parts[1])
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        let name = line[0..colon].clone()
+        let value = line[colon + 1..].trim()
+        req.headers.append(name, value)
+    }
+    let .Ok(table) = try bxum.RouteTable.build(app) else {
+        std.sys.Net.close_quiet(move fd)
+        return "bad routes"
+    }
+    let m = table.find(req.method, req.uri.path)
+    let res = m.answer(mut req, app)
+    let out = "HTTP/1.1 ${res.status.as_u16()} ${res.status.reason()}\r\n"
+    for f in res.headers.fields() { out.push("${f.name}: ${f.value}\r\n") }
+    out.push("\r\n")
+    let _ = try std.sys.Net.send(fd, out)
+    if res.body is .Stream {
+        let w = m.stream(mut req, bxum.Wire.of_socket(move fd, move buf), app)
+        w.close()
+    } else {
+        std.sys.Net.close_quiet(move fd)
+    }
+    "ok"
+}
+
+/// The socket test's handler: it waits on its own, then on a channel another task feeds, then
+/// echoes what comes while it also watches the channel.
+priv fn ws_socket_app(mut r: bxum.Router) needs { std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    websocket(mut r, "/echo", WebSocketOptions { protocols: ["echo"] }, { (_u: (), mut ws: WebSocket) -> () =>
+        let first = try ws.recv_timeout(20_000_000)
+        let _ = try ws.send(Message.text(match first { .Ok(t) => "$t", .Err(e) => "$e" }))
+        let ch = std.sync.Channel.unbounded<str>()
+        ch.with_receiver { rx =>
+            scope {
+                let feeder = fork {
+                    let _ = try std.tasks.sleep(std.time.millis(20))
+                    let _ = ch.send("tick")
+                }
+                let got = match try ws.recv_select(rx, .Some(5_000_000_000)) {
+                    .Ok(.Item { item }) => "item $item",
+                    .Ok(.Timeout) => "timeout",
+                    .Ok(_) => "other",
+                    .Err(e) => "$e",
+                }
+                feeder.join_ok()
+                let _ = try ws.send(Message.text(got))
+            }
+            while true {
+                match try ws.recv_select(rx, .None) {
+                    .Ok(.Message { message }) => match message {
+                        .Text { .. } | .Binary { .. } => { if (try ws.send(message)) is .Err(_) { break } },
+                        _ => {},
+                    },
+                    .Ok(.Item { item }) => { let _ = try ws.send(Message.text(item)) },
+                    _ => break,
+                }
+            }
+        }
+        std.sync.Channel.release(move ch)
+    })
+}
+
+/// The client's side of the loopback test: what it received, in order.
+priv fn ws_talk(port: u16) -> Vec<str> needs { std.sys.Net, std.sys.Random } fails { WebSocketError } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) else { fail WebSocketError.Io }
+    let c = WebSocketClient.handshake(move fd, "localhost", "/echo", ["echo3", "echo"])?
+    let seen: Vec<str> = ["${c.protocol() ?? "-"}"]
+    let big: Vec<u8> = [(i % 7).to_u8() for i in 0..200_000]
+    let steps = try {
+        seen.push("${c.recv()?}")
+        seen.push("${c.recv()?}")
+        c.send(Message.text("foobar"))?
+        seen.push("${c.recv()?}")
+        c.send(.Ping { bytes: b"ping".to_vec() })?
+        seen.push("${c.recv()?}")
+        c.send(Message.binary(big))?
+        seen.push("${c.recv()? == .Some(Message.binary(big))}")
+        c.close(.Some(CloseFrame { code: 1000, reason: "done" }))?
+        seen.push("${c.recv()?}")
+        seen.push("${c.recv()?}")
+    }
+    if steps is .Err(e) { seen.push("$e") }
+    c.disconnect()
+    seen
+}
+
+test "a client and a server talk over loopback TCP" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, .{})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l) ?? 0
+        let seen: Vec<str> = []
+        let served = ""
+        scope {
+            let server = fork { ws_serve_one(l, { mut r => ws_socket_app(mut r) }) }
+            seen = match try ws_talk(port) { .Ok(v) => v, .Err(e) => ["$e"] }
+            served = server.join_ok()
+        }
+        assert served == "ok"
+        assert seen == [
+            "echo",
+            "Option.Some { value: Message.Text { text: RecvTimeout.Timeout } }",
+            "Option.Some { value: Message.Text { text: item tick } }",
+            "Option.Some { value: Message.Text { text: foobar } }",
+            "Option.Some { value: Message.Pong { bytes: [112, 105, 110, 103] } }",
+            "true",
+            "Option.Some { value: Message.Close { frame: Option.Some { value: CloseFrame { code: 1000, reason: done } } } }",
+            "Option.None",
+        ]
+    }
+}
+
+priv fn ws_refused_by(port: u16) -> str needs { std.sys.Net, std.sys.Random } {
+    let .Ok(fd) = try std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }, .None) else { return "no connection" }
+    match try WebSocketClient.handshake(move fd, "localhost", "/", []) {
+        .Ok(c) => { c.disconnect(); "accepted" },
+        .Err(e) => "$e",
+    }
+}
+
+test "the client refuses a server that does not upgrade" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, .{})?
+        defer std.sys.Net.close_quiet(move l)
+        let port = std.sys.Net.local_port(l) ?? 0
+        let got = ""
+        let served = ""
+        scope {
+            let server = fork { ws_serve_one(l, { mut r => r.on0(bxum.MethodFilter.GET, "/", { => "no" }) }) }
+            got = ws_refused_by(port)
+            served = server.join_ok()
+        }
+        assert served == "ok"
+        assert got == "WebSocketError.Protocol { reason: handshake refused: HTTP/1.1 200 OK }"
+    }
+}

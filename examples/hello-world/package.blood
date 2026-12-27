@@ -2,5 +2,8 @@ Package {
     name: "hello-world"
     src: "src"
     entry: "hello_world.main"
-    deps: [Dep { name: "bxum" }]
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
 }

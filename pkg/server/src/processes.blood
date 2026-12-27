@@ -1,0 +1,105 @@
+/// Serving from several processes, so that a crash does not end the server.
+///
+/// Blood has no unwinding: a trap in a handler, such as an index out of bounds, ends its process.
+/// [[serve_processes]] starts this program again as worker processes that share the port, and
+/// starts another whenever one dies. A crash then costs the connections of one worker.
+namespace bxum.server
+
+/// Set in the environment of a worker process.
+priv const WORKER_VAR: str = "BXUM_WORKER"
+
+/// How often the parent looks after its workers.
+priv const LOOK_NS: u64 = 100_000_000
+
+/// What the parent process uses besides [[Serving]].
+pub bundle Supervising = { std.sys.Env, std.sys.Process, std.sys.Stdio }
+
+/// Serves `app` on `addr` from `count` processes. SIGINT or SIGTERM to the parent stops them all,
+/// gracefully; if the parent is killed, they stop by themselves.
+///
+/// Every worker runs `main` from its start, so what the app keeps in memory is kept once for each
+/// process: state that requests share belongs in a database or another service.
+pub fn serve_processes(count: u64, addr: std.sys.SocketAddr, config: ServeConfig, app: (mut bxum.Router) -> () from {})
+    needs { Serving, Supervising } fails { ServeError } {
+    if std.sys.Env.var(WORKER_VAR) is .Some(_) {
+        let own = config
+        // The parent says when to stop, by closing the pipe on standard input.
+        own.stops_on_signals = false
+        let l = listen_with(addr, .{ backlog: 1024, reuse_port: true })?
+        let stop = Stop.new()
+        let done = try run_server(move l, own, stop, true, app)
+        stop.release()
+        return done?
+    }
+    // Errors that no restart mends are found before anything starts.
+    if (try bxum.RouteTable.build(app)) is .Err(error) { fail .Routes { error } }
+    if addr.port() == 0 { fail .Io { error: std.sys.io(.Invalid, "a shared port cannot be 0") } }
+    let signals = match try std.sys.Signals.open([.Int, .Term]) { .Ok(w) => w, .Err(error) => fail .Io { error } }
+    let done = try look_after(std.num.max(count, 1), signals, config)
+    let _ = try std.sys.Signals.close(move signals)
+    if done is .Err(error) { fail .Io { error } }
+}
+
+/// Keeps `count` workers running until a signal comes.
+priv fn look_after(count: u64, signals: std.sys.SignalWatcher, config: ServeConfig)
+    needs { std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let program = std.sys.Process.self_path()?
+    let workers = Vec.new_linear<std.sys.IoChild>()
+    let failed: Option<std.sys.IoError> = .None
+    while workers.len_linear() < count && failed is .None {
+        match try start_worker(program) { .Ok(w) => workers.push_linear(move w), .Err(e) => { failed = .Some(e) } }
+    }
+    while failed is .None {
+        match try std.sys.Signals.wait(signals, .Some(LOOK_NS)) {
+            .Ok(.Some(_)) => break,
+            .Ok(.None) => {},
+            .Err(e) => { failed = .Some(e.clone()) },
+        }
+        for i in 0..count {
+            let .Ok(.Some(exit)) = try workers[i].try_wait() else { continue }
+            // 1 is a failure that `main` did not catch, such as a port that is taken: the next
+            // worker would fail as well.
+            if exit is .Code { code: 1 } {
+                failed = .Some(std.sys.io(.Other { code: std.os.ECHILD }, "a worker process failed to serve"))
+                break
+            }
+            std.sys.Stdio.eprintln("bxum: a worker process ended ($exit), starting another")
+            match try start_worker(program) {
+                .Ok(w) => {
+                    workers.push_linear(move w)
+                    if (try workers.swap_remove(i)) is .Ok(old) { let _ = try old.close_exit() }
+                },
+                // Out of processes or memory, perhaps: the next look tries again.
+                .Err(_) => {},
+            }
+        }
+    }
+    let end = deadline_in(config.drain_timeout).saturating_add(2_000_000_000)
+    for i in 0..workers.len_linear() { workers[i].close_stdin() }
+    Vec.drain_with(move workers) { move w =>
+        let left = end.saturating_sub(std.sys.Clock.now())
+        if (try w.wait_within(left)) is .Ok(.Some(_)) { let _ = try w.close_exit() } else { w.abort() }
+    }
+    if failed is .Some(e) { fail e }
+}
+
+/// Starts this program again as a worker.
+priv fn start_worker(program: str) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    let n: u64 = 0
+    while std.sys.Env.arg(n) is .Some(a) {
+        cmd.args.push(a)
+        n += 1
+    }
+    // A command takes its environment as text, so a variable that is not UTF-8 is left out.
+    let env: Vec<str> = []
+    for v in std.sys.Env.vars_bytes() {
+        if (try v.key.to_str()) is .Ok(key) && (try v.value.to_str()) is .Ok(value) { env.push("$key=$value") }
+    }
+    env.push("$WORKER_VAR=1")
+    cmd.env = .Some(env)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    // In a group of its own, so that Ctrl-C reaches the parent only.
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}

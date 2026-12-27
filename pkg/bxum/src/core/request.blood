@@ -1,0 +1,101 @@
+/// The request a handler, an extractor or a middleware sees.
+namespace bxum
+
+@derive(Copy, Eq, Show)
+pub enum Version { Http10, Http11 }
+
+/// The path and query of a request target, still percent-encoded.
+@derive(Eq, Show)
+pub struct Uri { pub path: str, pub query: Option<str> = .None }
+
+/// Splits an origin-form target such as `/a/b?c=d`. An empty path is `/`.
+pub fn Uri.parse(target: str) -> Uri {
+    let end = std.bytes.find_byte(target, 0, target.len(), '?')
+    let path = if end == 0 { "/" } else { target[0..end].clone() }
+    if end == target.len() { return Uri { path } }
+    Uri { path, query: .Some(target[end + 1..].clone()) }
+}
+
+pub fn Uri.text(u: Uri) -> str {
+    match u.query {
+        .Some(q) => "${u.path}?${q}",
+        .None => u.path.clone(),
+    }
+}
+
+/// The body as the server left it. It is read once, by the first extractor that wants it.
+pub enum RequestBody {
+    Ready { bytes: Vec<u8> },
+    /// The body is longer than the route allows; what was read of it is gone.
+    TooLarge { limit: u64 },
+    Taken,
+}
+
+/// One captured path segment, still percent-encoded.
+@derive(Eq, Show)
+pub struct PathParam { pub name: str, pub value: str }
+
+pub struct Request {
+    pub method: Method = .Get,
+    /// What this handler was routed by: inside [[Router.nest]] the prefix is gone.
+    /// [[Request.original_uri]] keeps the whole target.
+    pub uri: Uri,
+    pub version: Version = .Http11,
+    pub headers: HeaderMap = HeaderMap {},
+    pub extensions: Extensions = Extensions {},
+    pub peer: Option<std.sys.SocketAddr> = .None,
+    pub body: RequestBody = RequestBody.Ready { bytes: [] },
+    priv original: Option<Uri> = .None,
+    priv params: Vec<PathParam> = [],
+    priv matched_path: Option<str> = .None,
+    priv nested_path: Option<str> = .None,
+}
+
+/// A bodyless request for `target`, as tests and clients write one.
+pub fn Request.new(method: Method, target: str) -> Request { Request { method: method.clone(), uri: Uri.parse(target) } }
+
+pub fn Request.with_header(move req: Request, name: str, value: str) -> Request {
+    req.headers.append(name, value)
+    req
+}
+
+pub fn Request.with_body(move req: Request, bytes: [u8]) -> Request {
+    req.body = .Ready { bytes: bytes.to_vec() }
+    req
+}
+
+/// A request as a server read it.
+pub fn Request.from_parts(method: Method, move uri: Uri, version: Version, move headers: HeaderMap, move body: RequestBody) -> Request {
+    Request { method: method.clone(), uri, version, headers, body }
+}
+
+/// What stands in for a request that is somewhere else.
+priv fn empty_request() -> Request { Request { uri: Uri { path: "" } } }
+
+/// The target as the client sent it, before [[Router.nest]] took prefixes off.
+pub fn Request.original_uri(req: Request) -> Uri { match req.original { .Some(u) => u.clone(), .None => req.uri.clone() } }
+
+/// The pattern of the matched route, such as `/users/{id}`. A fallback has none.
+pub fn Request.matched_path(req: Request) -> Option<view str> { match req.matched_path { .Some(p) => .Some(p), .None => .None } }
+
+/// The pattern prefix of the enclosing [[Router.nest]] calls.
+pub fn Request.nested_path(req: Request) -> Option<view str> { match req.nested_path { .Some(p) => .Some(p), .None => .None } }
+
+/// Captured path segments in pattern order, still percent-encoded.
+pub fn Request.path_params(req: Request) -> [PathParam] { req.params.view_of() }
+
+/// Takes the body. The second caller, and any caller after the limit was passed, is rejected.
+pub fn Request.take_body(mut req: Request) -> Vec<u8> fails { Rejection } {
+    match std.mem.replace(mut req.body, .Taken) {
+        .Ready { bytes } => bytes,
+        .TooLarge { limit } => {
+            req.body = .TooLarge { limit }
+            fail Rejection.new(.BodyTooLarge, "Failed to buffer the request body: length limit exceeded")
+        },
+        .Taken => fail Rejection.new(.BodyTaken, "Cannot have two request body extractors for a single handler"),
+    }
+}
+
+/// Reads any extractor out of the request, for handlers and middleware that take the request
+/// itself.
+pub fn Request.extract<A: FromRequest>(mut req: Request) -> A from {} fails { Rejection } { A.from_request(mut req)? }

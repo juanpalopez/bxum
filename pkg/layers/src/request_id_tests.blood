@@ -1,0 +1,27 @@
+namespace bxum.layers
+
+priv fn rid_app(mut r: bxum.Router) needs { std.sys.Random, std.sys.Clock } {
+    request_id(mut r, REQUEST_ID_HEADER, { mut r =>
+        r.on(bxum.MethodFilter.GET, "/", { (req: bxum.Request) -> str => (req.headers.get("x-request-id") ?? "none").to_owned() })
+        r.on0(bxum.MethodFilter.GET, "/own", { => bxum.Response.new(.Ok).with_header("x-request-id", "mine") })
+    })
+}
+
+test "request ids are made, kept and sent back" {
+    provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
+        let made = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => rid_app(mut r) })?
+        let id = (made.headers.get("x-request-id") ?? "").to_owned()
+        assert made.text() == id
+        assert std.Uuid.parse(id)?.version() == 7
+        let other = bxum.oneshot(bxum.Request.new(.Get, "/"), { mut r => rid_app(mut r) })?
+        assert other.text() != id
+        let kept = bxum.oneshot(bxum.Request.new(.Get, "/").with_header("X-Request-Id", "abc-123"), { mut r => rid_app(mut r) })?
+        assert kept.text() == "abc-123"
+        assert kept.headers.get_all("x-request-id") == ["abc-123"]
+        let own = bxum.oneshot(bxum.Request.new(.Get, "/own"), { mut r => rid_app(mut r) })?
+        assert own.headers.get_all("x-request-id") == ["mine"]
+        let missing = bxum.oneshot(bxum.Request.new(.Get, "/nope"), { mut r => rid_app(mut r) })?
+        assert missing.status == .NotFound
+        assert missing.headers.get("x-request-id") is .Some(_)
+    }
+}

@@ -1,0 +1,117 @@
+/// Request methods and the sets of methods a route answers.
+namespace bxum
+
+/// An HTTP request method. A method Blood's `bxum` does not know by name is `.Other`.
+@derive(Eq, Hash, Show)
+pub enum Method {
+    Get,
+    Head,
+    Post,
+    Put,
+    Delete,
+    Patch,
+    Options,
+    Connect,
+    Trace,
+    Other { name: str },
+}
+
+/// Reads a method token. Methods are case-sensitive (RFC 9110 section 9.1).
+pub fn Method.parse(token: str) -> Method {
+    match token {
+        "GET" => .Get,
+        "HEAD" => .Head,
+        "POST" => .Post,
+        "PUT" => .Put,
+        "DELETE" => .Delete,
+        "PATCH" => .Patch,
+        "OPTIONS" => .Options,
+        "CONNECT" => .Connect,
+        "TRACE" => .Trace,
+        _ => .Other { name: token.clone() },
+    }
+}
+
+pub fn Method.as_str(m: Method) -> view str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Other { name } => name,
+    }
+}
+
+/// A set of methods, as one bit each. `MethodFilter.GET.or(MethodFilter.POST)` answers both.
+@derive(Copy, Eq)
+pub struct MethodFilter { priv bits: u16 }
+
+pub const MethodFilter.GET: MethodFilter = MethodFilter { bits: 1 }
+pub const MethodFilter.HEAD: MethodFilter = MethodFilter { bits: 2 }
+pub const MethodFilter.POST: MethodFilter = MethodFilter { bits: 4 }
+pub const MethodFilter.PUT: MethodFilter = MethodFilter { bits: 8 }
+pub const MethodFilter.DELETE: MethodFilter = MethodFilter { bits: 16 }
+pub const MethodFilter.PATCH: MethodFilter = MethodFilter { bits: 32 }
+pub const MethodFilter.OPTIONS: MethodFilter = MethodFilter { bits: 64 }
+pub const MethodFilter.CONNECT: MethodFilter = MethodFilter { bits: 128 }
+pub const MethodFilter.TRACE: MethodFilter = MethodFilter { bits: 256 }
+/// Every method, those without a name of their own too.
+pub const MethodFilter.ANY: MethodFilter = MethodFilter { bits: 1023 }
+/// No method.
+pub const MethodFilter.NONE: MethodFilter = MethodFilter { bits: 0 }
+
+pub fn MethodFilter.or(a: MethodFilter, b: MethodFilter) -> MethodFilter { MethodFilter { bits: a.bits | b.bits } }
+
+pub fn MethodFilter.overlaps(a: MethodFilter, b: MethodFilter) -> bool { a.bits & b.bits != 0 }
+
+/// The one-bit set of `m`; unknown methods share a bit that only `ANY` holds.
+pub fn MethodFilter.of(m: Method) -> MethodFilter {
+    match m {
+        .Get => MethodFilter.GET,
+        .Head => MethodFilter.HEAD,
+        .Post => MethodFilter.POST,
+        .Put => MethodFilter.PUT,
+        .Delete => MethodFilter.DELETE,
+        .Patch => MethodFilter.PATCH,
+        .Options => MethodFilter.OPTIONS,
+        .Connect => MethodFilter.CONNECT,
+        .Trace => MethodFilter.TRACE,
+        .Other { .. } => MethodFilter { bits: 512 },
+    }
+}
+
+/// Appends to an `Allow` value the methods of `f` that `seen` lacks, and adds them to `seen`. HEAD
+/// follows GET, which answers it too.
+priv fn push_allow(mut out: str, mut seen: MethodFilter, f: MethodFilter) {
+    let at: u16 = 1
+    for name in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"] {
+        if f.bits & at != 0 { push_method(mut out, mut seen, at, name) }
+        if at == 1 && f.bits & 1 != 0 { push_method(mut out, mut seen, 2, "HEAD") }
+        at <<= 1
+    }
+}
+
+priv fn push_method(mut out: str, mut seen: MethodFilter, bit: u16, name: str) {
+    if seen.bits & bit != 0 { return }
+    if !out.is_empty() { out.push(",") }
+    out.push(name)
+    seen.bits |= bit
+}
+/// The value of an `Allow` header for this set: `GET,HEAD,POST`.
+pub fn MethodFilter.allow(f: MethodFilter) -> str {
+    let out = ""
+    let at: u16 = 1
+    for name in ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"] {
+        if f.bits & at != 0 {
+            if !out.is_empty() { out.push(",") }
+            out.push(name)
+        }
+        at <<= 1
+    }
+    out
+}

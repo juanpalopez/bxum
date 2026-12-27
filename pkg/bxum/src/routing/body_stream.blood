@@ -1,0 +1,141 @@
+/// Request bodies read piece by piece, for uploads that should not be held in memory.
+namespace bxum
+
+/// How far a body was read.
+@derive(Copy)
+priv struct BodyProgress {
+    framing: BodyFraming = BodyFraming.Empty,
+    chunks: ChunkDecoder = ChunkDecoder {},
+    /// How many bytes the handler got.
+    got: u64 = 0,
+    limit: u64 = 0,
+    timeout_ns: u64 = 0,
+    /// Whether the peer waits for `100 Continue` before it sends the body.
+    owes_continue: bool = false,
+    is_done: bool = true,
+}
+
+/// The body of a request to a [[Router.receive]] route.
+pub struct BodyStream { priv wire: Wire, priv progress: BodyProgress }
+
+/// A body that comes in on `wire`, for a server: [[RouteMatch.answer_reading]] hands it to the
+/// handler. `owes_continue` says that the peer waits for `100 Continue`.
+pub fn BodyStream.incoming(move wire: Wire, framing: BodyFraming, limit: u64, timeout_ns: u64, owes_continue: bool) -> BodyStream {
+    BodyStream { wire, progress: BodyProgress { framing, limit, timeout_ns, owes_continue, is_done: framing is .Empty } }
+}
+
+/// Whether the body was read to its end.
+pub fn BodyStream.is_done(b: BodyStream) -> bool { b.progress.is_done }
+
+/// The wire, with what came after the part that was read.
+pub fn BodyStream.into_wire(move b: BodyStream) -> Wire {
+    let BodyStream { wire, .. } = move b
+    wire
+}
+
+/// Waits for the next piece of the body and adds it to `into`: at most 64 KiB at a time. Answers
+/// false once the body is over. Fails when the body passes the route's limit
+/// ([[Router.body_limit]]), breaks off, or stands still for [[bxum.server.ServeConfig.body_timeout]].
+pub fn BodyStream.read(mut b: BodyStream, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    while !b.progress.is_done {
+        if b.progress.framing is .Length { len } && len > b.progress.limit { fail body_too_large() }
+        let before = into.len()
+        if !b.wire.inbox().is_empty() { b.take_piece(mut into)? }
+        if into.len() > before { return true }
+        if !b.progress.is_done { b.wait_for_more()? }
+    }
+    false
+}
+
+/// Writes the rest of the body to the file `fd`, and answers how many bytes that were.
+pub fn BodyStream.copy_to(mut b: BodyStream, fd: std.os.Fd) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { Rejection, std.sys.IoError } {
+    let piece = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while b.read(mut piece)? {
+        std.sys.Fs.write_all(fd, piece.view_of())?
+        count += piece.len()
+        piece.clear()
+    }
+    count
+}
+
+/// Moves what arrived of the body to `into`.
+priv fn BodyStream.take_piece(mut b: BodyStream, mut into: std.bytes.Bytes) fails { Rejection } {
+    let before = into.len()
+    if b.progress.framing is .Length { len } {
+        let n = std.num.min(len - b.progress.got, b.wire.inbox().len())
+        into.push_bytes(b.wire.inbox()[0..n])
+        b.wire.consume(n)
+        b.progress.got += n
+        b.progress.is_done = b.progress.got == len
+        return
+    }
+    let chunks = b.progress.chunks
+    let room = b.progress.limit.saturating_sub(b.progress.got)
+    let used = match try chunks.feed(b.wire.inbox(), mut into, before.saturating_add(room)) {
+        .Ok(n) => n,
+        .Err(.TooLarge) => fail body_too_large(),
+        .Err(.Malformed) => fail Rejection.new(.BodyBroken, "Failed to read the request body: malformed chunked body"),
+    }
+    b.wire.consume(used)
+    b.progress.chunks = chunks
+    b.progress.got += into.len() - before
+    b.progress.is_done = chunks.is_done()
+}
+
+priv fn BodyStream.wait_for_more(mut b: BodyStream) needs { std.sys.Net, std.sys.Poll } fails { Rejection } {
+    if b.progress.owes_continue {
+        b.progress.owes_continue = false
+        if !b.wire.send_now(b"HTTP/1.1 100 Continue\r\n\r\n") { fail body_broke_off() }
+    }
+    match b.wire.try_fill(65_536) {
+        .Bytes => {},
+        .Closed => fail body_broke_off(),
+        .Blocked => if b.wire.wait_readable(deadline_after(b.progress.timeout_ns)) != .Some(true) {
+            fail Rejection.new(.BodyTimeout, "Failed to read the request body: the client sent nothing for too long")
+        },
+    }
+}
+
+priv fn body_too_large() -> Rejection { Rejection.new(.BodyTooLarge, "Failed to buffer the request body: length limit exceeded") }
+
+priv fn body_broke_off() -> Rejection { Rejection.new(.BodyBroken, "Failed to read the request body: it broke off") }
+
+/// Answers `methods` on `path` with `handler`, which reads the request's body itself, piece by
+/// piece: `A` cannot be an extractor that takes the body.
+///
+///     r.body_limit(10_000_000_000) { mut r =>
+///         r.receive(MethodFilter.PUT, "/files/{name}", { (name: bxum.Path<str>, mut body: bxum.BodyStream) -> str => .. })
+///     }
+///
+/// The handler keeps a worker for as long as the upload takes, like a [[Router.stream]] route, and
+/// counts towards the same number at once. A body that is not read to its end closes the
+/// connection after the response.
+pub fn Router.receive<A: FromRequest, R: IntoResponse>(
+    mut r: Router,
+    methods: MethodFilter,
+    path: str,
+    handler: (A, mut BodyStream) -> R,
+) {
+    r.names_receiver = true
+    let is_wanted = reaches_route(mut r, methods, path)
+    r.names_receiver = false
+    if !is_wanted || r.is_streaming { return }
+    let ready = std.mem.replace(mut r.req.body, .Taken)
+    // Without a server, as in tests, the body is already here.
+    if ready is .Ready { bytes } && !bytes.is_empty() {
+        std.mem.replace(mut r.wire, Wire.of_bytes(bytes)).forget()
+        r.incoming = BodyProgress { framing: .Length { len: bytes.len() }, limit: r.incoming.limit, is_done: false }
+    }
+    match try A.from_request(mut r.req) {
+        .Ok(a) => {
+            let body = BodyStream { wire: std.mem.replace(mut r.wire, Wire {}), progress: r.incoming }
+            r.out = .Some(handler(a, mut body).into_response())
+            let BodyStream { wire, progress } = move body
+            std.mem.replace(mut r.wire, move wire).forget()
+            r.incoming = progress
+        },
+        .Err(e) => { r.out = .Some(e.into_response()) },
+    }
+}

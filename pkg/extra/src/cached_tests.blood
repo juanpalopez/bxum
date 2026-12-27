@@ -1,0 +1,61 @@
+namespace bxum.extra
+
+/// How many times [[CachedStamp]] was read for a request, kept in its extensions.
+@derive(Copy, bind.Pack)
+priv struct CachedCount { n: u64 }
+impl bxum.ExtensionKey for CachedCount { fn extension_key() -> str { "bxum.tests.CachedCount" } }
+
+/// An extractor that counts its reads, standing in for an expensive one.
+@derive(Copy, bind.Pack, Eq, Show)
+priv struct CachedStamp { n: u64 }
+impl bxum.ExtensionKey for CachedStamp { fn extension_key() -> str { "bxum.tests.CachedStamp" } }
+impl bxum.FromRequest for CachedStamp {
+    fn from_request(mut req: bxum.Request) -> CachedStamp fails { bxum.Rejection } {
+        let n = (req.extensions.get<CachedCount>() ?? CachedCount { n: 0 }).n + 1
+        req.extensions.insert(CachedCount { n })
+        CachedStamp { n }
+    }
+}
+
+/// Rejects every request.
+@derive(Copy, bind.Pack)
+priv struct CachedNever { n: u64 }
+impl bxum.ExtensionKey for CachedNever { fn extension_key() -> str { "bxum.tests.CachedNever" } }
+impl bxum.FromRequest for CachedNever {
+    fn from_request(mut _req: bxum.Request) -> CachedNever fails { bxum.Rejection } { fail bxum.Rejection.new(.MissingExtension, "never") }
+}
+
+priv fn cached_count(req: bxum.Request) -> u64 { (req.extensions.get<CachedCount>() ?? CachedCount { n: 0 }).n }
+
+// axum-extra extract/cached.rs: works
+test "a cached extractor is read once per request" {
+    let req = bxum.Request.new(.Get, "/")
+    let first = Cached<CachedStamp>.from_request(mut req)?.value
+    assert cached_count(req) == 1
+    let second = Cached<CachedStamp>.from_request(mut req)?.value
+    assert cached_count(req) == 1
+    assert first == second
+    // The plain extractor still runs every time.
+    assert CachedStamp.from_request(mut req)?.n == 2
+    assert Cached<CachedStamp>.from_request(mut req)?.value.n == 1
+    // A new request starts over.
+    let other = bxum.Request.new(.Get, "/")
+    assert Cached<CachedStamp>.from_request(mut other)?.value.n == 1
+}
+
+test "a cached value is apart from the same type a middleware inserted" {
+    let req = bxum.Request.new(.Get, "/")
+    req.extensions.insert(CachedStamp { n: 40 })
+    assert Cached<CachedStamp>.from_request(mut req)?.value.n == 1
+    assert req.extensions.get<CachedStamp>() == .Some(CachedStamp { n: 40 })
+}
+
+test "a rejection is not cached" {
+    let req = bxum.Request.new(.Get, "/")
+    for _ in 0..2 {
+        match try Cached<CachedNever>.from_request(mut req) {
+            .Ok(_) => assert false,
+            .Err(r) => assert r.message == "never",
+        }
+    }
+}

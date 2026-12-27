@@ -1,9 +1,0 @@
-/// `bxum`: axum's routing and request handling, on Blood's standard library alone.
-Package {
-    name: "bxum"
-    version: "0.1.0"
-    src: "src"
-    caps: []
-    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    deps: []
-}
