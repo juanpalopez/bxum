@@ -34,7 +34,7 @@ run() {
 expect() { [[ $2 == *"$3"* ]] || fail "$1: expected '$3', got '$2'"; }
 
 # The first example of the README with the dependencies it names.
-grep '^Dep {' "$repo/README.md" | sed "s#https://[^\"]*#file://$repo#; s/tag: "[^"]*"/rev: "$rev"/" | project readme
+grep '^Dep {' "$repo/README.md" | sed "s#https://[^\"]*#file://$repo#; s/tag: \"[^\"]*\"/rev: \"$rev\"/" | project readme
 awk '/^```blood/ { on = 1; next } /^```/ { if (on) exit } on' "$repo/README.md" >"$work/readme/src/main.blood"
 run readme "$(sed -n 's/^namespace //p' "$work/readme/src/main.blood").main"
 expect "README: /" "$(curl -s "$url/")" "Hello, World!"
