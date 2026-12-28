@@ -1,3 +1,4 @@
 # https://ryuzcorp.com/blud/guide/configuration.html
 url = "https://ryuzcorp.com/bxum"
 description = "A web framework for Blood, and a rewrite of axum in it."
+links = [{ text = "Ryuz Corp", href = "https://ryuzcorp.com/" }]
