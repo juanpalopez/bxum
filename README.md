@@ -149,9 +149,9 @@ Live props and Precognition are not covered.
 
 ## The server
 
-One task waits on all connections. A connection takes a worker only while its handler runs, so idle connections and slow clients cost a few kilobytes and no thread. The pool starts with one worker for each CPU and grows, up to 250, when handlers block. `bxum.server.ServeConfig` has the limits and timeouts.
+Each CPU has a worker that waits on its share of the connections and runs their handlers itself, so a request never changes threads. Idle connections and slow clients cost a few kilobytes and no thread. When a handler blocks, another worker takes over the connections that wait behind it within a few milliseconds, and the server runs that route on workers of their own from then on, until it is quick again. The pool grows up to 250 workers for that. `bxum.server.ServeConfig` has the limits and timeouts.
 
-A stream, a tunnel or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 250 less one for each CPU may be open at once, and more get a 503.
+A stream, a tunnel or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 249 less one for each CPU may be open at once, and more get a 503.
 
 ### WebSockets
 
