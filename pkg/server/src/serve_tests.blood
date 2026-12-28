@@ -19,6 +19,10 @@ priv fn served_app(mut r: bxum.Router, gate: std.sync.Latch) needs { std.sys.Net
         },
     )
     r.get0("/", { => "hello" })
+    r.get0("/blocked", { =>
+        gate.wait()
+        "at last"
+    })
     r.post("/echo", { (body: str) -> str => body.clone() })
     r.get0("/big", { => "x".repeat(3_000_000) })
     r.get("/peer", { (req: bxum.Request) -> str => if req.peer is .Some { "known" } else { "unknown" } })
@@ -297,6 +301,66 @@ test "serve: keep-alive and pipelined requests on one connection" {
                 std.sys.Net.send(fd, one)?
                 assert read_to(fd, "hello")? == "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5||hello"
             }
+        } }?
+    }
+}
+
+test "serve: pipelined requests of every kind are answered in order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            let one = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+            let echo = "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc"
+            let big = "GET /big HTTP/1.1\r\nHost: x\r\n\r\n"
+            let stream = "GET /stream HTTP/1.1\r\nHost: x\r\n\r\n"
+            let count = "POST /count HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\nwxyz"
+            let hello = "HTTP/1.1 200 OK|content-type: text/plain; charset=utf-8|content-length: 5||hello"
+            let got = talk(port, "${one}${one}${echo}${one}${big}${one}${stream}${one}${count}${one}${ask_text("GET /late/206 HTTP/1.1")}")?
+            let parts = got.split(hello)
+            assert parts.len() == 7 && parts[0] == "" && parts[1] == ""
+            assert parts[2].ends_with("|content-length: 3||abc")
+            assert parts[3].ends_with("x") && parts[3].len() > 3_000_000
+            assert parts[4].contains("part 2;")
+            assert parts[5].starts_with("HTTP/1.1 ") && parts[6].contains("|late")
+        } }?
+    }
+}
+
+test "serve: a handler that blocks holds up nobody else" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(ServeConfig { workers: 1, max_workers: 4, stops_on_signals: false }) { port, gate, _stop => try {
+            let blocked = "GET /blocked HTTP/1.1\r\nHost: x\r\n\r\n"
+            let first = dial(port)?
+            defer std.sys.Net.close_quiet(move first)
+            std.sys.Net.send(first, blocked)?
+            for _ in 0..20 { assert talk(port, ask_text("GET / HTTP/1.1"))?.ends_with("||hello") }
+            // Its route is known to block by now, so the answer before it does not wait for it.
+            let second = dial(port)?
+            defer std.sys.Net.close_quiet(move second)
+            std.sys.Net.send(second, "GET / HTTP/1.1\r\nHost: x\r\n\r\n${blocked}")?
+            assert read_to(second, "hello")?.ends_with("||hello")
+            assert talk(port, ask_text("GET / HTTP/1.1"))?.ends_with("||hello")
+            gate.count_down()
+            assert read_to(first, "at last")?.ends_with("||at last")
+            assert read_to(second, "at last")?.ends_with("||at last")
+            // The route is quick from now on, and the connections still work.
+            for _ in 0..50 {
+                std.sys.Net.send(first, blocked)?
+                assert read_to(first, "at last")?.ends_with("||at last")
+            }
+        } }?
+    }
+}
+
+test "serve: a peer that is done sending gets its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Peers.Unknown } {
+        with_server(TEST_CONFIG) { port, _gate, _stop => try {
+            let fd = dial(port)?
+            defer std.sys.Net.close_quiet(move fd)
+            std.sys.Net.send(fd, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")?
+            std.sys.Net.shutdown_write(fd)?
+            let got = std.bytes.Bytes.new()
+            while std.sys.Net.recv(fd, mut got)? > 0 {}
+            assert undated(got).ends_with("||hello")
         } }?
     }
 }
