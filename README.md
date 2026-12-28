@@ -39,6 +39,7 @@ Split much as axum's crates are. An app needs `bxum` and `bxum.server`; the othe
 | [`bxum.ws`](pkg/ws) | WebSockets, for a server and a client | `axum`'s `ws` feature |
 | [`bxum.extra`](pkg/extra) | cookies, typed headers, typed paths, `Either`, JSON lines | `axum-extra` |
 | [`bxum.layers`](pkg/layers) | CORS, tracing, compression, authorization, rate limits, static files | `tower-http` |
+| [`bxum.inertia`](pkg/inertia) | pages of ilha, React, Vue or Svelte components, without an API | |
 
 A package's name is also how its names start: `bxum.Router`, `bxum.extra.CookieJar`. Blood finds a method only in the package of its type, so what `bxum.ws`, `bxum.extra` and `bxum.layers` add to a router is a function that takes the router first:
 
@@ -94,6 +95,57 @@ Handlers are plain blocking functions. They capture the app's state and use its 
 | tower's `TimeoutLayer`, `ConcurrencyLimitLayer` with `LoadShedLayer` | `bxum.layers.timeout`, `bxum.layers.concurrency_limit` |
 | `axum::serve(..).with_graceful_shutdown(..)` | `bxum.server.serve`; `bxum.server.serve_until` with a `bxum.server.Stop` |
 | `listenfd` | `bxum.server.listen_inherited` |
+
+## A frontend
+
+`bxum.inertia` speaks [Inertia](https://inertiajs.com) 3: routes, data and checks stay in Blood, a page is a component of your frontend, and there is no API and no client-side router between them. A handler names the component and gives it its props:
+
+```blood
+fn app(mut r: bxum.Router, config: bxum.inertia.Config) needs { bxum.inertia.Rendering, std.sys.Fs } {
+    bxum.layers.serve_dir(mut r, "/assets", "ui/dist/client/assets")
+    bxum.inertia.layer(mut r, config) { mut r =>
+        r.get("/events/{id}", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page =>
+            let page = inertia.render("Events/Show")
+            page.prop("title", "Launch party")
+            page.defer("guests", { => count_guests() })
+            page
+        })
+        r.post("/events", { (form: bxum.Json<NewEvent>) -> bxum.inertia.Redirect =>
+            if form.value.title.is_empty() {
+                let errors = bxum.inertia.Errors.new()
+                errors.add("title", "Give it a title.")
+                return bxum.inertia.back().with_errors(errors)
+            }
+            bxum.inertia.redirect("/").with_flash("message", "Created.")
+        })
+    }
+}
+```
+
+```tsx
+// ui/src/pages/Events/Show.tsx
+import { Deferred, Link } from "@ilha/inertia";
+
+const Show = ({ title, guests }: { title: string; guests?: number }) => (
+  <>
+    <h1>{title}</h1>
+    <Deferred data="guests" fallback="Counting...">{() => <p>{guests} guests</p>}</Deferred>
+    <Link href="/">All events</Link>
+  </>
+);
+
+export default Show;
+```
+
+Start from [`examples/inertia`](examples/inertia/src/main.blood): copy its `src/main.blood` and `ui`, which is in [ilha](https://ilha.build), small and quick to load. `ui-react` is the same in React with Inertia's own `@inertiajs/react`; `@inertiajs/vue3` and `@inertiajs/svelte` need nothing else from the server either.
+
+- `Config.new(Assets.vite("ui/dist/client", "src/main.tsx")?)` takes the scripts from Vite's build, `Assets.vite_dev(origin, entry)` from its running server. After a new deployment, open pages load anew at their next visit.
+- `Config.with_ssr()` has a Node.js process render first visits. When it is down, pages go out without.
+- `bxum.inertia.share` gives every page a prop, such as who is logged in. `Page.lazy`, `optional`, `defer` and `scroll` run what they are given only when the browser needs it; `Page.prop_with` also merges and caches.
+- Errors and flash messages reach the next page in a cookie, up to 4 kB, so there is no session to set up. The visitor can read and change it, so put no secrets in it.
+- The client's requests are JSON, so check for CSRF as for any app with cookies: `SameSite` cookies, or a look at `Origin`.
+
+Live props and Precognition are not covered.
 
 ## The server
 

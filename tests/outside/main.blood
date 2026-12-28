@@ -5,12 +5,15 @@ namespace outside
 @bxum.extra.TypedPath(path: "/users/{id}")
 struct UserPath { id: u64 }
 
-fn app(mut r: bxum.Router) needs { std.sys.Fs, std.sys.Net } {
+fn app(mut r: bxum.Router) needs { std.sys.Fs, std.sys.Net, bxum.inertia.Rendering } {
     bxum.layers.cors(mut r, bxum.layers.Cors.permissive()) { mut r =>
         r.get0("/", { => "Hello, World!" })
         r.get("/ip", { (c: bxum.ConnectInfo) -> str => "from ${c.addr}" })
         bxum.extra.typed_get(mut r, { (u: UserPath) -> str => "user ${u.id}" })
         bxum.layers.serve_dir(mut r, "/static", "www")
+        bxum.inertia.layer(mut r, bxum.inertia.Config.new(bxum.inertia.Assets.vite_dev("http://localhost:5173", "main.tsx"))) { mut r =>
+            r.get("/page", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page => inertia.render("Home") })
+        }
         bxum.ws.websocket_events(
             mut r,
             "/events",

@@ -1,0 +1,142 @@
+/// What an app says once about its frontend.
+namespace bxum.inertia
+
+/// The scripts and styles of the frontend, which [Vite](https://vite.dev) makes.
+pub struct Assets { priv tags: str, priv version: str, priv dev: str }
+
+/// Why there is no [[Config]].
+@derive(Eq, Show)
+pub enum ConfigError {
+    /// There is no such file. Build the frontend first, with `build.manifest` on in its
+    /// `vite.config`.
+    NoManifest { path: str },
+    /// The file is not a manifest of Vite, or lists other entries than the one asked for.
+    BadManifest { path: str, reason: str },
+    /// The template has no such mark, or has it twice.
+    BadTemplate { mark: str },
+    /// Not `http://`, an IP address or `localhost`, and a port.
+    BadAddress { origin: str },
+}
+
+@derive(std.Json)
+priv struct Chunk { file: str, css: Vec<str> = [], imports: Vec<str> = [] }
+
+/// The built frontend in `dir`, Vite's `build.outDir`. `entry` is the script it starts with, as
+/// Vite knows it: `src/main.tsx`. The files are expected at `/`; see [[Assets.vite_at]].
+///
+/// Serve them with `bxum.layers.serve_dir(mut r, "/assets", "$dir/assets")`.
+pub fn Assets.vite(dir: str, entry: str) -> Assets needs { std.sys.Fs } fails { ConfigError } { Assets.vite_at("/", dir, entry)? }
+
+/// Like [[Assets.vite]], for files at another place: `base` is that of the `vite.config`, such as
+/// `/build/` or `https://cdn.example.com/`.
+pub fn Assets.vite_at(base: str, dir: str, entry: str) -> Assets needs { std.sys.Fs } fails { ConfigError } {
+    let path = "$dir/.vite/manifest.json"
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? fail .NoManifest { path }
+    let chunks = match try std.json.decode_bytes<Map<str, Chunk>>(bytes) {
+        .Ok(m) => m,
+        .Err(e) => fail .BadManifest { path, reason: e.format() },
+    }
+    let main = chunks.lookup(entry) ?? fail .BadManifest { path, reason: "it has no entry `$entry`" }
+    let base = if base.ends_with("/") { base.clone() } else { "$base/" }
+    let names = [entry.clone()].to_vec()
+    let css: Vec<str> = []
+    let tags = ""
+    let at: u64 = 0
+    // Each chunk once: chunks may import each other.
+    while at < names.len() {
+        let chunk = chunks.lookup(names[at]) ?? fail .BadManifest { path, reason: "it has no `${names[at]}`" }
+        at += 1
+        if at > 1 { tags.push("<link rel=\"modulepreload\" href=\"${attribute(base)}${attribute(chunk.file)}\">\n") }
+        for file in chunk.css { if !css.contains(file) { css.push(file.clone()) } }
+        for name in chunk.imports { if !names.contains(name) { names.push(name.clone()) } }
+    }
+    for file in css { tags.push("<link rel=\"stylesheet\" href=\"${attribute(base)}${attribute(file)}\">\n") }
+    tags.push("<script type=\"module\" src=\"${attribute(base)}${attribute(main.file)}\"></script>\n")
+    let version = std.enc.hex_32(std.crypto.sha256(bytes))[0..32].clone()
+    Assets { tags, version, dev: "" }
+}
+
+/// The frontend from Vite's dev server at `origin`, which reloads what changes:
+/// `http://localhost:5173`.
+pub fn Assets.vite_dev(origin: str, entry: str) -> Assets {
+    let origin = if origin.ends_with("/") { origin[0..origin.len() - 1].clone() } else { origin.clone() }
+    let at = attribute(origin)
+    Assets { tags: "<script type=\"module\" src=\"$at/@vite/client\"></script>\n<script type=\"module\" src=\"$at/${attribute(entry)}\"></script>\n", version: "", dev: origin }
+}
+
+/// For `@vitejs/plugin-react` on the dev server, which cannot put this in a page it does not make.
+/// It changes nothing about a built frontend.
+pub fn Assets.with_react(move a: Assets) -> Assets {
+    if a.dev.is_empty() { return a }
+    let preamble = "<script type=\"module\">\nimport { injectIntoGlobalHook } from \"${attribute(a.dev)}/@react-refresh\";\ninjectIntoGlobalHook(window);\nwindow.$$RefreshReg$$ = () => {};\nwindow.$$RefreshSig$$ = () => (type) => type;\n</script>\n"
+    Assets { tags: "$preamble${a.tags}", ..a }
+}
+
+priv fn attribute(text: str) -> str { text.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;") }
+
+/// The document of [[Config.new]], around the head and the body.
+priv const DOCUMENT: [str; 3] = [
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n",
+    "</head>\n<body>\n",
+    "\n</body>\n</html>\n",
+]
+
+/// The settings of a [[layer]]. Make it once, in `main`.
+///
+///     let config = bxum.inertia.Config.new(bxum.inertia.Assets.vite("ui/dist/client", "src/main.tsx")?).with_ssr()
+pub struct Config {
+    priv tags: str,
+    priv dev: str,
+    /// Around the head and the body.
+    priv document: [str; 3],
+    priv ssr: Option<SsrServer> = .None,
+    /// Which build of the frontend this is. A client with another one loads the page anew.
+    pub version: str,
+    /// Encrypts what the browser's history keeps of pages, so [[Page.clear_history]] can end access
+    /// to it. Browsers do this only over HTTPS and on `localhost`.
+    pub encrypt_history: bool = false,
+    /// Sends all messages of a field, as a list, not just the first.
+    pub all_errors: bool = false,
+}
+
+pub fn Config.new(assets: Assets) -> Config {
+    Config {
+        tags: assets.tags.clone(),
+        dev: assets.dev.clone(),
+        document: DOCUMENT,
+        version: assets.version.clone(),
+    }
+}
+
+/// Another document around the pages than the plain one in English. `<!--inertia-head-->` marks where the scripts and styles go,
+/// `<!--inertia-body-->` where the page goes. Give a `<title>` the attribute `data-inertia`, or the
+/// titles of the pages do not replace it.
+pub fn Config.with_template(move c: Config, template: str) -> Config fails { ConfigError } {
+    Config { document: split_template(template)?, ..c }
+}
+
+priv fn split_template(template: str) -> [str; 3] fails { ConfigError } {
+    let (before, rest) = split_once(template, "<!--inertia-head-->")?
+    let (between, after) = split_once(rest, "<!--inertia-body-->")?
+    [before, between, after]
+}
+
+priv fn split_once(text: str, mark: str) -> (str, str) fails { ConfigError } {
+    let at = std.bytes.find(text, 0, text.len(), mark)
+    if at == text.len() || std.bytes.find(text, at + 1, text.len(), mark) != text.len() { fail .BadTemplate { mark: mark.clone() } }
+    (text[0..at].clone(), text[at + mark.len()..].clone())
+}
+
+/// Has pages for browsers rendered by the Inertia SSR server on this machine, at its usual port
+/// 13714; with [[Assets.vite_dev]] by the dev server, where `@inertiajs/vite` does it. When that
+/// fails, the page goes out without, and the browser renders it.
+pub fn Config.with_ssr(move c: Config) -> Config fails { ConfigError } {
+    if c.dev.is_empty() { return c.with_ssr_at("http://127.0.0.1:13714")? }
+    let dev = c.dev.clone()
+    Config { ssr: .Some(parse_ssr_server(dev, "/__inertia_ssr") ?? fail .BadAddress { origin: dev }), ..c }
+}
+
+/// Like [[Config.with_ssr]], for a server at another address: `http://127.0.0.1:13715`.
+pub fn Config.with_ssr_at(move c: Config, origin: str) -> Config fails { ConfigError } {
+    Config { ssr: .Some(parse_ssr_server(origin, "/render") ?? fail .BadAddress { origin: origin.clone() }), ..c }
+}

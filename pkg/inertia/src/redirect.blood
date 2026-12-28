@@ -1,0 +1,167 @@
+/// Redirects, and what travels with them to the next page: messages and validation errors.
+///
+/// It is kept in a cookie, `inertia_handoff`, for at most five minutes, and the page that shows it
+/// removes it. The visitor can read and change the cookie, so put nothing in it that they may not
+/// see, and take no decision by it. A cookie holds 4 kB: what is too long loses its flash data
+/// first, then its errors.
+namespace bxum.inertia
+
+/// Messages about the fields of a form.
+pub struct Errors { priv fields: Map<str, Vec<str>> = Map.new<str, Vec<str>>() }
+
+pub fn Errors.new() -> Errors { Errors {} }
+
+/// Adds a message to `field`. The client gets the first one of each field, unless
+/// [[Config.all_errors]].
+pub fn Errors.add(mut e: Errors, field: str, message: str) {
+    let messages = e.fields.lookup(field) ?? []
+    messages.push(message.clone())
+    e.fields.insert(field.clone(), messages)
+}
+
+pub fn Errors.is_empty(e: Errors) -> bool { e.fields.len() == 0 }
+
+/// The error bag of [[Redirect.with_errors]].
+priv const DEFAULT_BAG: str = "default"
+
+/// What a response hands to the next page.
+@derive(std.Json)
+priv struct Handoff {
+    flash: Map<str, std.json.Value> = Map.new<str, std.json.Value>(),
+    /// Bag, field, messages.
+    errors: Map<str, Map<str, Vec<str>>> = Map.new<str, Map<str, Vec<str>>>(),
+    clears: bool = false,
+    keeps_fragment: bool = false,
+}
+
+/// Reads what the visitor sent; anything else than a handoff is an empty one.
+priv fn parse_handoff(json: str) -> Handoff {
+    if json.is_empty() { return Handoff {} }
+    match try std.json.decode<Handoff>(json) { .Ok(h) => h, .Err(_) => Handoff {} }
+}
+
+priv fn Handoff.is_empty(h: Handoff) -> bool { h.flash.len() == 0 && h.errors.len() == 0 && !h.clears && !h.keeps_fragment }
+
+/// The `errors` prop. A form that names an error bag gets its errors below that name.
+priv fn errors_json(h: Handoff, bag: str, all: bool) -> str {
+    if h.errors.lookup(DEFAULT_BAG) is .Some(fields) {
+        let json = fields_json(fields, all)
+        return if bag.is_empty() { json } else { "{${std.json.encode(bag)}:$json}" }
+    }
+    let out = "{"
+    let bags = Members { count: 0 }
+    for (name, fields) in h.errors.entries() { push_member(mut bags, mut out, name, fields_json(fields, all)) }
+    out.push("}")
+    out
+}
+
+priv fn fields_json(fields: Map<str, Vec<str>>, all: bool) -> str {
+    let out = "{"
+    let members = Members { count: 0 }
+    for (field, messages) in fields.entries() {
+        if messages.is_empty() { continue }
+        push_member(mut members, mut out, field, if all { std.json.encode(messages) } else { std.json.encode(messages[0]) })
+    }
+    out.push("}")
+    out
+}
+
+/// A redirect that takes things along to the next page.
+pub struct Redirect {
+    priv to: str,
+    priv kind: AnswerKind,
+    priv handoff: Handoff = Handoff {},
+}
+
+/// To another page of the app.
+///
+///     bxum.inertia.redirect("/events").with_flash("message", "Created")
+pub fn redirect(to: str) -> Redirect { Redirect { to: to.clone(), kind: .Redirect } }
+
+/// To the page the request came from, for a form with errors. Without a `Referer` of this host it
+/// is `/`.
+pub fn back() -> Redirect { Redirect { to: "/", kind: .Back } }
+
+/// Out of the app, or to a part of it without Inertia: the browser loads `url` anew.
+pub fn location(url: str) -> Redirect { Redirect { to: url.clone(), kind: .External } }
+
+/// The next page has `errors` in its `errors` prop, where `useForm` finds them.
+pub fn Redirect.with_errors(move r: Redirect, errors: Errors) -> Redirect { r.with_errors_in(DEFAULT_BAG, errors) }
+
+/// Like [[Redirect.with_errors]], below the name `bag`, where a page has several forms.
+pub fn Redirect.with_errors_in(move r: Redirect, bag: str, errors: Errors) -> Redirect {
+    if !errors.is_empty() { r.handoff.errors.insert(bag.clone(), errors.fields.clone()) }
+    r
+}
+
+/// The next page has `value` in its `flash`, which the browser's history does not keep.
+pub fn Redirect.with_flash<T: std.Json>(move r: Redirect, name: str, value: T) -> Redirect {
+    if (try std.json.Value.parse(std.json.encode(value))) is .Ok(v) { r.handoff.flash.insert(name.clone(), v) }
+    r
+}
+
+/// See [[Page.clear_history]].
+pub fn Redirect.clear_history(move r: Redirect) -> Redirect {
+    r.handoff.clears = true
+    r
+}
+
+/// See [[Page.preserve_fragment]].
+pub fn Redirect.preserve_fragment(move r: Redirect) -> Redirect {
+    r.handoff.keeps_fragment = true
+    r
+}
+
+/// What a handler answered, for the layer.
+@derive(bind.Pack)
+priv struct Answer {
+    kind: AnswerKind,
+    /// A [[Handoff]] as JSON.
+    handoff: str = "",
+    /// Why a page could not be made.
+    failure: str = "",
+}
+
+@derive(Copy, Eq, bind.Pack)
+priv enum AnswerKind { Page, Redirect, Back, External, Failed, Other }
+
+impl bxum.ExtensionKey for Answer { fn extension_key() -> str { "bxum.inertia.Answer" } }
+
+impl bxum.IntoResponse for Redirect {
+    fn into_response(move x: Redirect) -> bxum.Response {
+        let res = bxum.Redirect.to(x.to).into_response()
+        res.extensions.insert(Answer { kind: x.kind, handoff: std.json.encode(x.handoff) })
+        res
+    }
+}
+
+priv const COOKIE: str = "inertia_handoff"
+
+/// Browsers drop a cookie of more than 4096 bytes, its attributes included.
+priv const MAX_COOKIE: u64 = 4096
+
+priv fn read_cookie(headers: bxum.HeaderMap) -> Option<str> {
+    let jar = bxum.extra.CookieJar.from_headers(headers)
+    match jar.get(COOKIE) { .Some(c) => .Some(c.value.clone()), .None => .None }
+}
+
+/// Leaves `handoff` with the visitor in place of the one that came, if any.
+priv fn hand_over(mut res: bxum.Response, move handoff: Handoff, had_one: bool, is_secure: bool) {
+    if handoff.is_empty() && !had_one { return }
+    let set = handoff_cookie(handoff, is_secure)
+    if set.len() > MAX_COOKIE {
+        handoff.flash = Map.new<str, std.json.Value>()
+        set = handoff_cookie(handoff, is_secure)
+    }
+    if set.len() > MAX_COOKIE {
+        handoff.errors = Map.new<str, Map<str, Vec<str>>>()
+        set = handoff_cookie(handoff, is_secure)
+    }
+    res.headers.append("set-cookie", set)
+}
+
+priv fn handoff_cookie(handoff: Handoff, is_secure: bool) -> str {
+    let c = bxum.extra.Cookie.new(COOKIE, std.json.encode(handoff)).with_path("/").with_http_only(true).with_same_site(.Lax).with_secure(is_secure)
+    let c = if handoff.is_empty() { c.into_removal() } else { c.with_max_age(300) }
+    match try c.to_set_cookie() { .Ok(text) => text, .Err(_) => "" }
+}

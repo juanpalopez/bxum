@@ -1,0 +1,250 @@
+namespace bxum.inertia
+
+@derive(std.Json)
+priv struct NewEvent { title: str }
+
+priv fn events(mut r: bxum.Router, config: Config) needs { Rendering } {
+    layer(mut r, config) { mut r =>
+        share(mut r, { (req: bxum.Request, mut shared: Shared) -> () =>
+            shared.prop("method", req.method.as_str().to_owned())
+            shared.prop("app", "Events")
+        }) { mut r =>
+            r.get("/", { (inertia: Inertia) -> Page => inertia.render("Home") })
+            r.get("/own", { (inertia: Inertia) -> Page =>
+                let page = inertia.render("Own")
+                page.prop("app", "Mine")
+                page
+            })
+            r.post("/events", { (form: bxum.Json<NewEvent>) -> Redirect =>
+                if !form.value.title.is_empty() { return redirect("/").with_flash("message", "Created") }
+                let errors = Errors.new()
+                errors.add("title", "Give it a title")
+                errors.add("title", "Really")
+                back().with_errors(errors)
+            })
+            r.on(bxum.MethodFilter.ANY, "/found", { (_: bxum.Method) -> (bxum.StatusCode, bxum.HeaderMap) =>
+                let h = bxum.HeaderMap.new()
+                h.append("location", "/")
+                (.Found, h)
+            })
+            r.get0("/moved", { => redirect("/list#end") })
+            r.get0("/out", { => location("https://example.com/pay") })
+            r.post0("/done", { => () })
+            r.get0("/plain", { => "plain" })
+            r.post0("/logout", { => redirect("/").clear_history() })
+            r.fallback({ (inertia: Inertia) -> (bxum.StatusCode, Page) => (.NotFound, inertia.render("Missing")) })
+        }
+    }
+}
+
+@inline
+priv fn ask(move req: bxum.Request) -> bxum.Response needs { Rendering } fails { bxum.RouteError } {
+    bxum.oneshot(move req, { mut r => events(mut r, built()) })?
+}
+
+priv fn browser(target: str) -> bxum.Request { bxum.Request.new(.Get, target).with_header("host", "app.test") }
+
+priv fn with_method(move req: bxum.Request, method: bxum.Method) -> bxum.Request {
+    req.method = method.clone()
+    req
+}
+
+priv fn submit(target: str, body: str) -> bxum.Request {
+    with_method(visit(target), .Post).with_header("content-type", "application/json").with_body(body)
+}
+
+/// The request that follows `res`, with its cookie.
+priv fn then(move req: bxum.Request, res: bxum.Response) -> bxum.Request {
+    let set = header_text(res.headers, "set-cookie")
+    req.with_header("cookie", set[0..std.bytes.find_byte(set, 0, set.len(), ';')].clone())
+}
+
+test "layer: a browser gets a document with the page object in it" {
+    provide { std.sys.Host } {
+        let res = ask(browser("/"))?
+        assert header_text(res.headers, "content-type") == "text/html; charset=utf-8"
+        assert header_text(res.headers, "vary") == "X-Inertia"
+        assert !res.headers.contains("x-inertia")
+        assert !res.headers.contains("set-cookie")
+        let text = res.text()
+        assert text.starts_with("<!doctype html>")
+        assert text.contains("<script src=\"/app.js\"></script>\n</head>")
+        assert text.contains("<script data-page=\"app\" type=\"application/json\">{\"component\":\"Home\",")
+        assert text.contains("}</script><div id=\"app\"></div>")
+    }
+}
+
+test "layer: the client gets JSON" {
+    provide { std.sys.Host } {
+        let res = ask(visit("/"))?
+        assert header_text(res.headers, "x-inertia") == "true"
+        assert header_text(res.headers, "vary") == "X-Inertia"
+        assert header_text(res.headers, "content-type") == "application/json"
+    }
+}
+
+test "layer: text in a document cannot end its script, and is still the same text" {
+    provide { std.sys.Host } {
+        let evil = "</script><script>alert(1)</script><!-- &amp; <!--inertia-body-->"
+        let text = bxum.oneshot(browser("/"), { mut r =>
+            layer(mut r, built()) { mut r =>
+                r.get("/", { (inertia: Inertia) -> Page =>
+                    let page = inertia.render("Home")
+                    page.prop("evil", evil)
+                    page
+                })
+            }
+        })?.text()
+        let from = std.bytes.find(text, 0, text.len(), "application/json\">") + 18
+        let end = std.bytes.find(text, from, text.len(), "</script>")
+        assert at(text[from..end], "props/evil") == std.json.encode(evil)
+        assert !text[from..end].contains("<")
+        assert !text.contains("alert(1)</script>")
+    }
+}
+
+test "layer: shared props are in every page, and a page may set its own" {
+    provide { std.sys.Host } {
+        assert at(ask(visit("/"))?.text(), "props") == "{\"errors\":{},\"method\":\"GET\",\"app\":\"Events\"}"
+        assert at(ask(visit("/"))?.text(), "sharedProps") == "[\"errors\",\"method\",\"app\"]"
+        assert at(ask(visit("/own"))?.text(), "props/app") == "\"Mine\""
+        assert at(ask(visit("/").with_header("x-inertia-partial-component", "Home").with_header("x-inertia-partial-data", "app"))?.text(), "props") == "{\"errors\":{},\"app\":\"Events\"}"
+    }
+}
+
+test "layer: the status around a page stays" {
+    provide { std.sys.Host } {
+        let res = ask(visit("/nowhere"))?
+        assert res.status == .NotFound
+        assert header_text(res.headers, "x-inertia") == "true"
+        assert at(res.text(), "component") == "\"Missing\""
+        assert ask(browser("/nowhere"))?.status == .NotFound
+    }
+}
+
+test "layer: a client with old scripts loads the page anew" {
+    provide { std.sys.Host } {
+        let old = bxum.Request.new(.Get, "/?a=1").with_header("x-inertia", "true").with_header("x-inertia-version", "v0").with_header("cookie", "inertia_handoff=x")
+        let res = ask(move old)?
+        assert res.status == .Conflict
+        assert header_text(res.headers, "x-inertia-location") == "/?a=1"
+        assert header_text(res.headers, "x-inertia-version") == "v1"
+        // What waits for the next page waits on.
+        assert !res.headers.contains("set-cookie")
+        assert ask(bxum.Request.new(.Get, "/").with_header("x-inertia", "true"))?.status == .Conflict
+        let post = bxum.Request.new(.Post, "/done").with_header("x-inertia", "true").with_header("x-inertia-version", "v0")
+        assert ask(move post)?.status == .SeeOther
+    }
+}
+
+test "layer: errors go back to the form, for one page" {
+    provide { std.sys.Host } {
+        let sent = ask(submit("/events", "{\"title\":\"\"}").with_header("referer", "https://app.test/new?step=2#x"))?
+        assert sent.status == .SeeOther
+        assert header_text(sent.headers, "location") == "/new?step=2"
+        assert header_text(sent.headers, "set-cookie").contains("; HttpOnly; SameSite=Lax; Path=/; Max-Age=300")
+        let page = ask(then(visit("/"), sent))?
+        assert at(page.text(), "props/errors") == "{\"title\":\"Give it a title\"}"
+        assert header_text(page.headers, "set-cookie").contains("Max-Age=0")
+        let bag = ask(then(visit("/").with_header("x-inertia-error-bag", "create"), sent))?
+        assert at(bag.text(), "props/errors") == "{\"create\":{\"title\":\"Give it a title\"}}"
+        let all = bxum.oneshot(then(visit("/"), sent), { mut r => events(mut r, Config { all_errors: true, ..built() }) })?
+        assert at(all.text(), "props/errors") == "{\"title\":[\"Give it a title\",\"Really\"]}"
+    }
+}
+
+test "layer: a message survives further redirects, errors do not" {
+    provide { std.sys.Host } {
+        let sent = ask(submit("/events", "{\"title\":\"Party\"}"))?
+        assert header_text(sent.headers, "location") == "/"
+        assert at(ask(then(visit("/"), sent))?.text(), "flash") == "{\"message\":\"Created\"}"
+        let on = ask(then(visit("/found"), sent))?
+        assert at(ask(then(visit("/"), on))?.text(), "flash") == "{\"message\":\"Created\"}"
+        // An answer that is no page uses it up.
+        assert header_text(ask(then(visit("/plain"), sent))?.headers, "set-cookie").contains("Max-Age=0")
+        let wrong = ask(submit("/events", "{\"title\":\"\"}"))?
+        assert header_text(ask(then(visit("/found"), wrong))?.headers, "set-cookie").contains("Max-Age=0")
+    }
+}
+
+test "layer: a redirect can clear the history" {
+    provide { std.sys.Host } {
+        let sent = ask(submit("/logout", ""))?
+        assert at(ask(then(visit("/"), sent))?.text(), "clearHistory") == "true"
+    }
+}
+
+test "layer: a handoff made up by the visitor does no harm" {
+    provide { std.sys.Host } {
+        for value in ["x", "[]", "%7B%22flash%22%3A1%7D", "%7B%22errors%22%3A%7B%22default%22%3A%7B%22a%22%3A1%7D%7D%7D", "%7B%22flash%22%3A%7B%7D%2C%22component%22%3A%22Admin%22%7D"] {
+            let page = ask(visit("/").with_header("cookie", "inertia_handoff=$value"))?.text()
+            assert at(page, "component") == "\"Home\""
+            assert at(page, "props/errors") == "{}"
+            assert at(page, "flash") == "-"
+        }
+    }
+}
+
+test "layer: a handoff that does not fit into a cookie loses its message first" {
+    provide { std.sys.Host } {
+        let res = bxum.oneshot(visit("/"), { mut r =>
+            layer(mut r, built()) { mut r =>
+                r.get0("/", { =>
+                    let errors = Errors.new()
+                    errors.add("a", "b")
+                    redirect("/").with_flash("long", "x".repeat(5000)).with_errors(errors)
+                })
+            }
+        })?
+        assert header_text(res.headers, "set-cookie").len() < 4096
+        let page = ask(then(visit("/"), res))?.text()
+        assert at(page, "flash") == "-"
+        assert at(page, "props/errors") == "{\"a\":\"b\"}"
+    }
+}
+
+test "layer: back leads to a page of this host only" {
+    provide { std.sys.Host } {
+        for (referer, wanted) in [
+            ("https://app.test/a?b", "/a?b"), ("https://app.test", "/"), ("https://evil.test/a", "/"), ("https://app.test//evil.test", "/"),
+            ("https://app.test/\\evil.test", "/"), ("https://app.test@evil.test/a", "/"), ("nonsense", "/"),
+        ] {
+            let res = ask(submit("/done", "").with_header("referer", referer))?
+            assert res.status == .SeeOther
+            assert header_text(res.headers, "location") == wanted
+        }
+    }
+}
+
+test "layer: redirects are what the client can follow" {
+    provide { std.sys.Host } {
+        assert ask(visit("/found"))?.status == .Found
+        assert ask(with_method(visit("/found"), .Put))?.status == .SeeOther
+        assert ask(with_method(browser("/found"), .Delete))?.status == .Found
+        let fragment = ask(visit("/moved"))?
+        assert fragment.status == .Conflict
+        assert header_text(fragment.headers, "x-inertia-redirect") == "/list#end"
+        assert !fragment.headers.contains("location")
+        assert header_text(ask(visit("/moved").with_header("purpose", "prefetch"))?.headers, "location") == "/list#end"
+        assert header_text(ask(browser("/moved"))?.headers, "location") == "/list#end"
+        let out = ask(visit("/out"))?
+        assert out.status == .Conflict
+        assert header_text(out.headers, "x-inertia-location") == "https://example.com/pay"
+        assert header_text(ask(browser("/out"))?.headers, "location") == "https://example.com/pay"
+    }
+}
+
+test "layer: other answers pass through" {
+    provide { std.sys.Host } {
+        assert ask(visit("/plain"))?.text() == "plain"
+        assert ask(with_method(browser("/done"), .Post))?.status == .Ok
+    }
+}
+
+test "layer: Inertia without a layer says so" {
+    provide { std.sys.Host } {
+        let res = bxum.oneshot(visit("/"), { mut r => r.get("/", { (inertia: Inertia) -> Page => inertia.render("Home") }) })?
+        assert res.status == .InternalServerError
+        assert res.text().contains("bxum.inertia.layer")
+    }
+}

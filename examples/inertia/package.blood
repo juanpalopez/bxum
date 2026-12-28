@@ -1,0 +1,11 @@
+Package {
+    name: "inertia"
+    src: "src"
+    entry: "inertia.main"
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.inertia", caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio] }
+        Dep { name: "bxum.layers", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bxum.server", caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+    ]
+}

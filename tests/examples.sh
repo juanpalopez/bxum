@@ -134,6 +134,17 @@ stop
 run reverse_proxy; ask '*200*Hello, world!' -i $url; ask '*404*' -i $url/nowhere; ask '*200*content-length: 13*' -I $url; stop
 run http_proxy; ask 'Hello, World!' $url; ask '*403*' -i -X CONNECT --request-target a.example:22 $url; stop
 
+# With what Vite would have built.
+mkdir -p "$dir/ui/dist/client/.vite" "$dir/ui/dist/client/assets"
+echo '{"src/main.tsx":{"file":"assets/main-1.js","src":"src/main.tsx","isEntry":true}}' >"$dir/ui/dist/client/.vite/manifest.json"
+echo '// the app' >"$dir/ui/dist/client/assets/main-1.js"
+UI=ui run inertia
+ask '*src="/assets/main-1.js"*"component":"Events/Index"*"deferredProps"*<div id="app">*' $url; ask '// the app' $url/assets/main-1.js
+ask '*409*x-inertia-location: /events/1*' -i $url/events/1 -H 'x-inertia: true'
+ask '*303*location: /events/new*' -i $url/events -H 'x-inertia: true' -H "referer: $url/events/new" -c "$dir/cookies" -H "$json" -d '{"title":"","place":"Faro"}'
+ask '*"errors":{"title":"Give it a title."}*' $url/events/new -b "$dir/cookies"
+stop
+
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>/dev/null
 port=7878 run tls_server

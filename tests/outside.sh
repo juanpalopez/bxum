@@ -57,6 +57,7 @@ expect "peer" "$(curl -s "$url/ip")" "from 127.0.0.1:"
 expect "typed path" "$(curl -s "$url/users/7")" "user 7"
 expect "bad path" "$(curl -s "$url/users/x")" "Cannot parse \`id\`"
 expect "file" "$(curl -s "$url/static/a.txt")" "a file"
+expect "Inertia" "$(curl -s "$url/page")" '"component":"Home"'
 upgrade() {
     curl -s -i -m 1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' \
         -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' --output - "$url/$1" | tr -d '\0' || true

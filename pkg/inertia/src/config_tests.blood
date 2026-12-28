@@ -1,0 +1,56 @@
+namespace bxum.inertia
+
+priv const MANIFEST: str = "{\"src/main.tsx\":{\"file\":\"assets/main-1.js\",\"src\":\"src/main.tsx\",\"isEntry\":true,\"imports\":[\"_a.js\"],\"dynamicImports\":[\"src/pages/Home.tsx\"],\"css\":[\"assets/main-1.css\"]},\"_a.js\":{\"file\":\"assets/a-2.js\",\"imports\":[\"_b.js\"],\"css\":[\"assets/a-2.css\"]},\"_b.js\":{\"file\":\"assets/b-3.js\",\"imports\":[\"_a.js\"],\"css\":[\"assets/a-2.css\"]},\"src/pages/Home.tsx\":{\"file\":\"assets/Home-4.js\",\"imports\":[\"src/main.tsx\"]}}"
+
+priv fn put_manifest(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("dist/.vite")?
+    std.sys.write_text("dist/.vite/manifest.json", text)?
+}
+
+test "config: a built frontend is linked with all its static parts, once each" {
+    provide { std.sys.MemFs } {
+        put_manifest(MANIFEST)?
+        let assets = Assets.vite("dist", "src/main.tsx")?
+        assert assets.tags == "<link rel=\"modulepreload\" href=\"/assets/a-2.js\">\n<link rel=\"modulepreload\" href=\"/assets/b-3.js\">\n<link rel=\"stylesheet\" href=\"/assets/main-1.css\">\n<link rel=\"stylesheet\" href=\"/assets/a-2.css\">\n<script type=\"module\" src=\"/assets/main-1.js\"></script>\n"
+        assert Assets.vite_at("https://cdn.test/b", "dist", "src/main.tsx")?.tags.contains("src=\"https://cdn.test/b/assets/main-1.js\"")
+        assert assets.version.len() == 32
+        put_manifest("$MANIFEST ")?
+        assert Assets.vite("dist", "src/main.tsx")?.version != assets.version
+    }
+}
+
+test "config: what is wrong with a build is named" {
+    provide { std.sys.MemFs } {
+        assert (try Assets.vite("dist", "src/main.tsx")) is .Err(.NoManifest { path }) && path == "dist/.vite/manifest.json"
+        put_manifest(MANIFEST)?
+        assert (try Assets.vite("dist", "main.ts")) is .Err(.BadManifest { reason, .. }) && reason.contains("main.ts")
+        put_manifest("{")?
+        assert (try Assets.vite("dist", "main.ts")) is .Err(.BadManifest { .. })
+    }
+}
+
+test "config: the dev server's scripts" {
+    let assets = Assets.vite_dev("http://localhost:5173/", "src/main.tsx")
+    assert assets.tags == "<script type=\"module\" src=\"http://localhost:5173/@vite/client\"></script>\n<script type=\"module\" src=\"http://localhost:5173/src/main.tsx\"></script>\n"
+    let react = assets.with_react()
+    assert react.tags.starts_with("<script type=\"module\">\nimport { injectIntoGlobalHook } from \"http://localhost:5173/@react-refresh\";")
+    assert react.tags.contains("window.$$RefreshReg$$ = ")
+}
+
+test "config: a template has both marks once" {
+    let config = built().with_template("<a><!--inertia-head--><b><!--inertia-body--><c>")?
+    assert config.document[0] == "<a>"
+    assert config.document[1] == "<b>"
+    assert config.document[2] == "<c>"
+    for bad in ["", "<!--inertia-head-->", "<!--inertia-body--><!--inertia-head-->", "<!--inertia-head--><!--inertia-body--><!--inertia-body-->"] {
+        assert (try built().with_template(bad)) is .Err(.BadTemplate { .. })
+    }
+}
+
+test "config: addresses of an SSR server" {
+    assert parse_ssr_server("http://localhost:5173", "/r") is .Some(s) && s.addresses.len() == 2
+    assert parse_ssr_server("http://[::1]:5173/", "/r") is .Some(s) && s.host == "[::1]:5173"
+    for bad in ["https://127.0.0.1:1", "http://127.0.0.1", "http://example.com:80", "127.0.0.1:80", "http://127.0.0.1:99999", "http://[::1]"] {
+        assert parse_ssr_server(bad, "/r") is .None
+    }
+}

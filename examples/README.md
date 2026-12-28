@@ -58,7 +58,7 @@ They serve on port 3000. Where one needs more than Blood's standard library, it 
 | versioning | [versioning](versioning/src/main.blood) |
 | websockets | [websockets](websockets/src/main.blood) |
 
-[processes](processes/src/main.blood) has no counterpart: it serves from several processes on one port.
+[processes](processes/src/main.blood) has no counterpart: it serves from several processes on one port. Nor has [inertia](inertia/src/main.blood): pages in [ilha](inertia/ui) or [React](inertia/ui-react) on a bxum backend. Its frontend is built with npm.
 
 ## Not here
 

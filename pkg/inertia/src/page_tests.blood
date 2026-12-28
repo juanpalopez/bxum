@@ -1,0 +1,225 @@
+namespace bxum.inertia
+
+@derive(std.Json)
+priv struct User { id: u64, name: str }
+
+@derive(std.Json)
+priv struct Auth { user: User, can: Vec<str> }
+
+@derive(std.Json, Eq, Show)
+priv struct Post { id: u64 }
+
+priv fn built() -> Config { Config.new(Assets { tags: "<script src=\"/app.js\"></script>\n", version: "v1", dev: "" }) }
+
+/// A visit by the client.
+priv fn visit(target: str) -> bxum.Request {
+    bxum.Request.new(.Get, target).with_header("host", "app.test").with_header("x-inertia", "true").with_header("x-inertia-version", "v1")
+}
+
+/// A partial reload of `Home`.
+priv fn reload(field: str, names: str) -> bxum.Request {
+    visit("/").with_header("x-inertia-partial-component", "Home").with_header("x-inertia-partial-${field}", names)
+}
+
+/// What is at `path` of a page object, as JSON; `-` when there is nothing.
+priv fn at(json: str, path: str) -> str {
+    let v = (try std.json.Value.parse(json)).ok() ?? return "not JSON: $json"
+    for name in path.split("/") { v = (try v.get(name)).ok() ?? return "-" }
+    v.encode()
+}
+
+/// Answers `req` with a page `Home` that `fill` puts props on.
+@inline
+priv fn home(move req: bxum.Request, fill: (mut Page) -> ()) -> str needs { Rendering } fails { bxum.RouteError } {
+    bxum.oneshot(move req, { mut r =>
+        layer(mut r, built()) { mut r =>
+            r.get("/", { (inertia: Inertia) -> Page =>
+                let page = inertia.render("Home")
+                fill(mut page)
+                page
+            })
+        }
+    })?.text()
+}
+
+priv fn users(mut page: Page) {
+    page.prop("users", ["Ada", "Bo"].to_vec())
+    page.prop("auth", Auth { user: User { id: 1, name: "Ada" }, can: ["edit"].to_vec() })
+    page.lazy("count", { => 2u64 })
+    page.optional("roles", { => ["admin"].to_vec() })
+    page.always("now", { => 5u64 })
+    page.defer("stats", { => 42u64 })
+    page.prop_with("feed", Prop.new().deferred().in_group("side"), { => 1u64 })
+}
+
+test "page: a visit gets the props, and the names of the deferred ones" {
+    provide { std.sys.Host } {
+        let page = home(visit("/?q=1"), users)?
+        assert at(page, "component") == "\"Home\""
+        assert at(page, "url") == "\"/?q=1\""
+        assert at(page, "version") == "\"v1\""
+        assert at(page, "props") == "{\"errors\":{},\"users\":[\"Ada\",\"Bo\"],\"auth\":{\"user\":{\"id\":1,\"name\":\"Ada\"},\"can\":[\"edit\"]},\"count\":2,\"now\":5}"
+        assert at(page, "deferredProps") == "{\"default\":[\"stats\"],\"side\":[\"feed\"]}"
+        assert at(page, "encryptHistory") == "-"
+        assert at(page, "flash") == "-"
+    }
+}
+
+test "page: a partial reload gets what it asks for and what is always sent" {
+    provide { std.sys.Host } {
+        assert at(home(reload("data", "roles, stats"), users)?, "props") == "{\"errors\":{},\"roles\":[\"admin\"],\"now\":5,\"stats\":42}"
+        assert at(home(reload("data", "stats"), users)?, "deferredProps") == "-"
+        assert at(home(reload("except", "users,auth,now,feed"), users)?, "props") == "{\"errors\":{},\"count\":2,\"roles\":[\"admin\"],\"now\":5,\"stats\":42}"
+        let both = reload("data", "users,count").with_header("x-inertia-partial-except", "count")
+        assert at(home(move both, users)?, "props") == "{\"errors\":{},\"users\":[\"Ada\",\"Bo\"],\"now\":5}"
+    }
+}
+
+test "page: a partial reload reaches into a prop" {
+    provide { std.sys.Host } {
+        assert at(home(reload("data", "auth.user.name"), users)?, "props/auth") == "{\"user\":{\"name\":\"Ada\"}}"
+        assert at(home(reload("except", "auth.user"), users)?, "props/auth") == "{\"can\":[\"edit\"]}"
+        assert at(home(reload("data", "auth.nothing"), users)?, "props/auth") == "{}"
+    }
+}
+
+test "page: a partial reload of another component is a whole visit" {
+    provide { std.sys.Host } {
+        let other = visit("/").with_header("x-inertia-partial-component", "Login").with_header("x-inertia-partial-data", "stats")
+        let page = home(move other, users)?
+        assert at(page, "props/count") == "2"
+        assert at(page, "props/stats") == "-"
+        assert at(page, "deferredProps/default") == "[\"stats\"]"
+    }
+}
+
+priv fn counted(mut page: Page, runs: std.sync.Atomic<u64>) {
+    page.lazy("lazy", { => runs.fetch_add(1, .SeqCst) })
+    page.optional("optional", { => runs.fetch_add(10, .SeqCst) })
+    page.defer("deferred", { => runs.fetch_add(100, .SeqCst) })
+    page.prop_with("once", Prop.new().once(), { => runs.fetch_add(1000, .SeqCst) })
+}
+
+test "page: a function runs only when its prop is sent" {
+    provide { std.sys.Host } {
+        let runs = std.sync.Atomic.new(0u64)
+        let _ = home(visit("/").with_header("x-inertia-except-once-props", "once"), { mut page: Page => counted(mut page, runs) })?
+        assert runs.load(.SeqCst) == 1
+        let _ = home(reload("data", "deferred"), { mut page: Page => counted(mut page, runs) })?
+        assert runs.load(.SeqCst) == 101
+        let _ = home(visit("/"), { mut page: Page => counted(mut page, runs) })?
+        assert runs.load(.SeqCst) == 1102
+    }
+}
+
+priv fn feed(mut page: Page) {
+    page.prop_with("new", Prop.new().merged().matching("id"), { => [Post { id: 1 }].to_vec() })
+    page.prop_with("old", Prop.new().prepended(), { => [1u64].to_vec() })
+    page.prop_with("chat", Prop.new().deep_merged(), { => Post { id: 1 } })
+    page.prop_with("later", Prop.new().deferred().merged(), { => [1u64].to_vec() })
+}
+
+test "page: merged props are labelled, unless the client resets them" {
+    provide { std.sys.Host } {
+        let page = home(visit("/"), feed)?
+        assert at(page, "mergeProps") == "[\"new\",\"later\"]"
+        assert at(page, "prependProps") == "[\"old\"]"
+        assert at(page, "deepMergeProps") == "[\"chat\"]"
+        assert at(page, "matchPropsOn") == "[\"new.id\"]"
+        assert at(home(reload("data", "new"), feed)?, "mergeProps") == "[\"new\"]"
+        let reset = home(reload("data", "new").with_header("x-inertia-reset", "new"), feed)?
+        assert at(reset, "mergeProps") == "-"
+        assert at(reset, "matchPropsOn") == "-"
+        assert at(reset, "props/new") == "[{\"id\":1}]"
+    }
+}
+
+priv fn plans(mut page: Page) {
+    page.prop_with("plans", Prop.new().once(), { => 1u64 })
+    page.prop_with("lands", Prop.new().once_as("geo").expires_in(60), { => 2u64 })
+    page.prop_with("rates", Prop.new().once().fresh(true), { => 3u64 })
+    page.prop_with("slow", Prop.new().deferred().once(), { => 4u64 })
+}
+
+test "page: the client keeps once props" {
+    provide { std.sys.Host } {
+        let first = home(visit("/"), plans)?
+        assert at(first, "props") == "{\"errors\":{},\"plans\":1,\"lands\":2,\"rates\":3}"
+        assert at(first, "onceProps/plans") == "{\"prop\":\"plans\",\"expiresAt\":null}"
+        assert at(first, "onceProps/geo/prop") == "\"lands\""
+        assert at(first, "onceProps/geo/expiresAt").ends_with("000")
+        let later = home(visit("/").with_header("x-inertia-except-once-props", "plans,geo,rates,slow"), plans)?
+        assert at(later, "props") == "{\"errors\":{},\"rates\":3}"
+        assert at(later, "onceProps/plans/prop") == "\"plans\""
+        assert at(later, "deferredProps") == "-"
+        // A partial reload that asks for one gets it.
+        assert at(home(reload("data", "plans").with_header("x-inertia-except-once-props", "plans"), plans)?, "props/plans") == "1"
+    }
+}
+
+priv fn posts(mut page: Page) {
+    page.scroll("posts", Prop.new().matching("id"), { => Scroll.numbered([Post { id: 3 }].to_vec(), 2, 3) })
+}
+
+test "page: a list to scroll through says where it is" {
+    provide { std.sys.Host } {
+        let page = home(visit("/?page=2"), posts)?
+        assert at(page, "props/posts") == "{\"data\":[{\"id\":3}]}"
+        assert at(page, "scrollProps/posts") == "{\"pageName\":\"page\",\"previousPage\":1,\"nextPage\":3,\"currentPage\":2,\"reset\":false}"
+        assert at(page, "mergeProps") == "[\"posts.data\"]"
+        assert at(page, "matchPropsOn") == "[\"posts.data.id\"]"
+        let up = home(reload("data", "posts").with_header("x-inertia-infinite-scroll-merge-intent", "prepend"), posts)?
+        assert at(up, "prependProps") == "[\"posts.data\"]"
+        assert at(up, "mergeProps") == "-"
+        let reset = home(reload("data", "posts").with_header("x-inertia-reset", "posts"), posts)?
+        assert at(reset, "scrollProps/posts/reset") == "true"
+        assert at(reset, "mergeProps") == "-"
+        let deferred = home(visit("/"), { mut page: Page => page.scroll("posts", Prop.new().deferred(), { => Scroll.numbered([1u64].to_vec(), 1, 1) }) })?
+        assert at(deferred, "scrollProps") == "-"
+        assert at(deferred, "deferredProps/default") == "[\"posts\"]"
+    }
+}
+
+@derive(Show)
+priv struct Offline {}
+
+priv fn offline() -> u64 fails { Offline } { fail Offline {} }
+
+priv fn rescued(mut page: Page) { page.try_prop("stats", Prop.new().deferred().rescued(), { => try offline() }) }
+
+test "page: a prop that fails breaks the page, or only itself when rescued" {
+    provide { std.sys.Host } {
+        let page = home(reload("data", "stats"), rescued)?
+        assert at(page, "rescuedProps") == "[\"stats\"]"
+        assert at(page, "props") == "{\"errors\":{}}"
+        let res = bxum.oneshot(visit("/"), { mut r =>
+            layer(mut r, built()) { mut r =>
+                r.get("/", { (inertia: Inertia) -> Page =>
+                    let page = inertia.render("Home")
+                    page.try_prop("stats", Prop.new(), { => try offline() })
+                    page
+                })
+            }
+        })?
+        assert res.status == .InternalServerError
+        // The reason is for the log, not for the visitor.
+        assert res.text() == ""
+    }
+}
+
+test "page: a name with a dot is refused" {
+    provide { std.sys.Host } { assert home(visit("/"), { mut page: Page => page.prop("auth.user", 1u64) })? == "" }
+}
+
+test "page: options about the history" {
+    provide { std.sys.Host } {
+        let page = home(visit("/"), { mut page: Page =>
+            page.encrypt_history(true)
+            page.clear_history()
+            page.preserve_fragment()
+        })?
+        assert at(page, "encryptHistory") == "true"
+        assert at(page, "clearHistory") == "true"
+        assert at(page, "preserveFragment") == "true"
+    }
+}

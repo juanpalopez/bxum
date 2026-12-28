@@ -1,0 +1,105 @@
+/// When a prop is sent, and what the client does with it.
+namespace bxum.inertia
+
+/// When a prop is sent.
+@derive(Copy, Eq, Show)
+priv enum Loading { Eager, Always, Optional, Deferred }
+
+/// What the client does with a new value on a partial reload.
+@derive(Copy, Eq, Show)
+priv enum Merging { Replace, Append, Prepend, Deep }
+
+/// The options of a prop, for [[Page.prop_with]]. They go together in any combination:
+///
+///     bxum.inertia.Prop.new().deferred().in_group("feed").merged().matching("id")
+pub struct Prop {
+    priv loading: Loading = .Eager,
+    priv group: str = "default",
+    priv merging: Merging = .Replace,
+    priv match_on: Vec<str> = [],
+    priv is_once: bool = false,
+    priv once_key: str = "",
+    priv expires_in_s: Option<u64> = .None,
+    priv is_fresh: bool = false,
+    priv is_rescued: bool = false,
+}
+
+/// A prop that is sent with the page, and by a partial reload that asks for it.
+pub fn Prop.new() -> Prop { Prop {} }
+
+/// Sent with every response, also by partial reloads that ask for something else.
+pub fn Prop.always(move p: Prop) -> Prop { Prop { loading: .Always, ..p } }
+
+/// Sent only when a partial reload asks for it.
+pub fn Prop.optional(move p: Prop) -> Prop { Prop { loading: .Optional, ..p } }
+
+/// Left out of the page at first; the client asks for it once the page is shown.
+pub fn Prop.deferred(move p: Prop) -> Prop { Prop { loading: .Deferred, ..p } }
+
+/// Deferred props of one group come in one request, those of different groups side by side.
+pub fn Prop.in_group(move p: Prop, group: str) -> Prop { Prop { group: group.clone(), ..p } }
+
+/// On a partial reload the client adds the new items behind those it has.
+pub fn Prop.merged(move p: Prop) -> Prop { Prop { merging: .Append, ..p } }
+
+/// On a partial reload the client puts the new items before those it has.
+pub fn Prop.prepended(move p: Prop) -> Prop { Prop { merging: .Prepend, ..p } }
+
+/// On a partial reload the client merges objects and lists at every depth.
+pub fn Prop.deep_merged(move p: Prop) -> Prop { Prop { merging: .Deep, ..p } }
+
+/// When merging, an item whose `field` equals that of an item the client has replaces it.
+pub fn Prop.matching(move p: Prop, field: str) -> Prop {
+    p.match_on.push(field.clone())
+    p
+}
+
+/// The client keeps the value and uses it on later pages with this prop, where it is not computed
+/// again.
+pub fn Prop.once(move p: Prop) -> Prop { Prop { is_once: true, ..p } }
+
+/// Like [[Prop.once]], remembered as `key`, for pages that have the value under other names.
+pub fn Prop.once_as(move p: Prop, key: str) -> Prop { Prop { is_once: true, once_key: key.clone(), ..p } }
+
+/// The client forgets a once prop after `seconds`.
+pub fn Prop.expires_in(move p: Prop, seconds: u64) -> Prop { Prop { expires_in_s: .Some(seconds), ..p } }
+
+/// Sends a once prop although the client has it, as after a change.
+pub fn Prop.fresh(move p: Prop, on: bool) -> Prop { Prop { is_fresh: on, ..p } }
+
+/// When [[Page.try_prop]] fails, the page goes out without the prop, and the client shows the
+/// `rescue` view of its `Deferred`.
+pub fn Prop.rescued(move p: Prop) -> Prop { Prop { is_rescued: true, ..p } }
+
+/// One page of a longer list, for the client's `InfiniteScroll` (see [[Page.scroll]]).
+pub struct Scroll<T: std.Json> {
+    pub items: Vec<T>,
+    /// The query parameter that picks the page.
+    pub page_name: str = "page",
+    pub previous: Option<ScrollPage> = .None,
+    pub next: Option<ScrollPage> = .None,
+    pub current: Option<ScrollPage> = .None,
+}
+
+/// Names a page: by its number, or by a cursor.
+@derive(Eq, Show)
+pub enum ScrollPage { Number { number: u64 }, Cursor { cursor: str } }
+
+/// Page `current` of `last`, both counted from 1.
+pub fn Scroll.numbered<T: std.Json>(move items: Vec<T>, current: u64, last: u64) -> Scroll<T> {
+    Scroll {
+        items,
+        // Past the end it leads back to the last page, not through empty ones.
+        previous: if current > 1 { .Some(.Number { number: std.num.min(current - 1, std.num.max(last, 1)) }) } else { .None },
+        next: if current < last { .Some(.Number { number: current + 1 }) } else { .None },
+        current: .Some(.Number { number: current }),
+    }
+}
+
+priv fn scroll_page_json(page: Option<ScrollPage>) -> str {
+    match page {
+        .Some(.Number { number }) => "$number",
+        .Some(.Cursor { cursor }) => std.json.encode(cursor),
+        .None => "null",
+    }
+}

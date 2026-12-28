@@ -1,0 +1,37 @@
+/// `bxum.inertia`: apps whose pages are components of React, Vue, Svelte or ilha, routed and fed by
+/// bxum without an API between them. The server half of [Inertia](https://inertiajs.com), version 3 of
+/// its protocol; Laravel's adapters are the ones it follows.
+///
+///     @derive(std.Json)
+///     struct NewEvent { title: str }
+///
+///     fn app(mut r: bxum.Router, config: bxum.inertia.Config) needs { bxum.inertia.Rendering, std.sys.Fs } {
+///         bxum.layers.serve_dir(mut r, "/assets", "ui/dist/client/assets")
+///         bxum.inertia.layer(mut r, config) { mut r =>
+///             r.get("/events", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page =>
+///                 let page = inertia.render("Events/Index")
+///                 page.prop("events", ["Launch party"].to_vec())
+///                 page.defer("stats", { => load_stats() })
+///                 page
+///             })
+///             r.post("/events", { (form: bxum.Json<NewEvent>) -> bxum.inertia.Redirect =>
+///                 let errors = bxum.inertia.Errors.new()
+///                 if form.value.title.is_empty() { errors.add("title", "Give it a title") }
+///                 if !errors.is_empty() { return bxum.inertia.back().with_errors(errors) }
+///                 bxum.inertia.redirect("/events").with_flash("message", "Created")
+///             })
+///         }
+///     }
+///
+/// Not covered: live props, and Precognition's checks of a form before it is sent.
+Package {
+    name: "bxum.inertia"
+    version: "0.4.0"
+    src: "src"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bxum", caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "bxum.extra", caps: [.Fs, .Net, .Random, .Scheduler] }
+    ]
+}

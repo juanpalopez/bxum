@@ -1,0 +1,79 @@
+/// What the headers of a request ask for, and what the layer tells the handlers behind it.
+namespace bxum.inertia
+
+/// The Inertia headers of a request.
+priv struct Visit {
+    /// The client asks for JSON. Without it, this is a browser that wants a document.
+    is_inertia: bool,
+    /// The component of a partial reload.
+    partial: str,
+    only: Vec<str>,
+    except: Vec<str>,
+    reset: Vec<str>,
+    /// Keys of the once props the client has.
+    has_once: Vec<str>,
+    /// An infinite scroll loads the page before the ones it has.
+    prepends: bool,
+    error_bag: str,
+}
+
+priv fn visit_of(headers: bxum.HeaderMap) -> Visit {
+    Visit {
+        is_inertia: headers.contains("x-inertia"),
+        partial: header_text(headers, "x-inertia-partial-component"),
+        only: header_items(headers, "x-inertia-partial-data"),
+        except: header_items(headers, "x-inertia-partial-except"),
+        reset: header_items(headers, "x-inertia-reset"),
+        has_once: header_items(headers, "x-inertia-except-once-props"),
+        prepends: header_text(headers, "x-inertia-infinite-scroll-merge-intent") == "prepend",
+        error_bag: header_text(headers, "x-inertia-error-bag"),
+    }
+}
+
+priv fn header_text(headers: bxum.HeaderMap, name: str) -> str {
+    match headers.get(name) { .Some(v) => v.to_owned(), .None => "" }
+}
+
+/// The items of a comma-separated field, trimmed, without empty ones.
+priv fn header_items(headers: bxum.HeaderMap, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = header_text(headers, name)
+    for item in std.text.split_views(text, ",") {
+        let item = std.text.trim_view(item)
+        if !item.is_empty() { out.push(item.to_owned()) }
+    }
+    out
+}
+
+/// Whether `path` is `parent` or below it: `auth.user` is within `auth`.
+priv fn is_within(path: str, parent: str) -> bool {
+    path == parent || (path.len() > parent.len() && path.starts_with(parent) && path.byte(parent.len()) == '.')
+}
+
+priv fn is_excepted(v: Visit, path: str) -> bool { v.except.any({ e => is_within(path, e) }) }
+
+/// Whether a partial reload wants `path`, or something below it.
+priv fn wants(v: Visit, path: str) -> bool {
+    (v.only.is_empty() || v.only.any({ o => is_within(path, o) || is_within(o, path) })) && !is_excepted(v, path)
+}
+
+/// Whether a partial reload wants all of `path`: only then may the client merge it.
+priv fn wants_all(v: Visit, path: str) -> bool {
+    (v.only.is_empty() || v.only.any({ o => is_within(path, o) })) && !is_excepted(v, path)
+}
+
+/// What the layer hands to [[Inertia]].
+@derive(bind.Pack)
+priv struct Context {
+    version: str,
+    encrypt_history: bool,
+    all_errors: bool,
+    /// Milliseconds since 1970.
+    now_ms: u64,
+    /// The [[Handoff]] of the request, as JSON.
+    handoff: str,
+    /// Shared props: name and JSON.
+    shared: Vec<(str, str)>,
+}
+
+impl bxum.ExtensionKey for Context { fn extension_key() -> str { "bxum.inertia.Context" } }

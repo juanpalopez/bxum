@@ -1,0 +1,133 @@
+/// Has a page rendered by the Inertia SSR server, a Node.js or Bun process beside this one.
+namespace bxum.inertia
+
+/// Where to have pages rendered.
+priv struct SsrServer { addresses: Vec<std.sys.SocketAddr>, host: str, path: str, timeout_ns: u64 = SSR_TIMEOUT_NS }
+
+/// What the server made of a page.
+@derive(std.Json)
+priv struct Rendered { head: Vec<str>, body: str }
+
+/// Why a page was not rendered, for the log.
+priv struct Unrendered { why: str }
+
+/// A page is sent without rendering after this long.
+priv const SSR_TIMEOUT_NS: u64 = 5_000_000_000
+
+/// The most bytes read of an answer.
+priv const SSR_LIMIT: u64 = 16_777_216
+
+/// Reads `http://127.0.0.1:13714`. Only an IP address or `localhost`, as names are not looked up.
+priv fn parse_ssr_server(origin: str, path: str) -> Option<SsrServer> {
+    if !origin.starts_with("http://") { return .None }
+    let host = origin["http://".len()..]
+    let host: view str = if host.ends_with("/") { host[0..host.len() - 1] } else { host }
+    let colon = host.len()
+    for i in 0..host.len() { if host.byte(i) == ':' { colon = i } }
+    if colon == host.len() || host.ends_with("]") { return .None }
+    let port: Option<u16> = try std.num.parse_u16(host[colon + 1..])
+    let port = port ?? return .None
+    let name: view str = host[0..colon]
+    // Node.js listens on either of the two for `localhost`.
+    let ips: Vec<str> = if name == "localhost" {
+        ["127.0.0.1", "::1"].to_vec()
+    } else if name.starts_with("[") && name.ends_with("]") {
+        [name[1..name.len() - 1].clone()].to_vec()
+    } else {
+        [name.to_owned()].to_vec()
+    }
+    let addresses: Vec<std.sys.SocketAddr> = []
+    for ip in ips { addresses.push((try std.sys.SocketAddr.parse_ip(ip, port)).ok() ?? return .None) }
+    .Some(SsrServer { addresses, host: host.to_owned(), path: path.clone() })
+}
+
+priv fn render_remotely(server: SsrServer, page: str) -> Rendered needs { std.sys.Net, std.sys.Poll } fails { Unrendered } {
+    let fd = connect(server)?
+    defer std.sys.Net.close_quiet(move fd)
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) { fail Unrendered { why: "$e" } }
+    let deadline = bxum.deadline_after(server.timeout_ns)
+    let head = "POST ${server.path} HTTP/1.1\r\nhost: ${server.host}\r\ncontent-type: application/json\r\ncontent-length: ${page.len()}\r\nconnection: close\r\n\r\n"
+    send_all(fd, head, deadline)?
+    send_all(fd, page, deadline)?
+    let answer = std.bytes.Bytes.new()
+    // The server closes the connection after its answer.
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut answer, 65_536) {
+            .Ok(0) => break,
+            .Ok(_) => if answer.len() > SSR_LIMIT { fail Unrendered { why: "its answer is too long" } },
+            .Err(e) if e.kind is .WouldBlock => wait_for(fd, .Readable, deadline)?,
+            .Err(e) => fail Unrendered { why: "$e" },
+        }
+    }
+    read_answer(answer.view_of())?
+}
+
+priv fn connect(server: SsrServer) -> std.os.Fd needs { std.sys.Net } fails { Unrendered } {
+    let why = ""
+    for address in server.addresses {
+        match try std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 1, nsec: 0 })) {
+            .Ok(fd) => return fd,
+            .Err(e) => { why = "$e" },
+        }
+    }
+    fail Unrendered { why: "nothing answers at ${server.host}: $why" }
+}
+
+priv fn send_all(fd: std.os.Fd, bytes: [u8], deadline: u64) needs { std.sys.Net, std.sys.Poll } fails { Unrendered } {
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        match try std.sys.Net.send_vectored2(fd, bytes[sent..], []) {
+            .Ok(count) => sent += count,
+            .Err(e) if e.kind is .WouldBlock => wait_for(fd, .Writable, deadline)?,
+            .Err(e) => fail Unrendered { why: "$e" },
+        }
+    }
+}
+
+priv fn wait_for(fd: std.os.Fd, interest: std.sys.InterestFlag, deadline: u64) needs { std.sys.Poll } fails { Unrendered } {
+    let slot = std.sync.IoSlot.new()
+    let is_ready = try {
+        let io = slot.io(fd.borrow(), std.sys.Interest.of(interest))?
+        std.sync.wait_any(mut slot, [io], .Some(deadline))? is .Some
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.tasks.Cancelled {} => false,
+    }
+    let _ = try std.sync.IoSlot.close(move slot)
+    if !is_ready { fail Unrendered { why: "it took too long" } }
+}
+
+/// Reads a whole HTTP/1.1 response.
+priv fn read_answer(answer: [u8]) -> Rendered fails { Unrendered } {
+    let end = std.bytes.find(answer, 0, answer.len(), "\r\n\r\n")
+    if end == answer.len() { fail Unrendered { why: "its answer is not HTTP" } }
+    let head = std.text.from_utf8_lossy(answer[0..end])
+    let body = answer[end + 4..].to_vec()
+    let length: Option<u64> = .None
+    for line in std.text.split_views(head, "\r\n") {
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon == line.len() { continue }
+        let value = std.text.trim_view(line[colon + 1..])
+        if std.text.eq_ignore_ascii_case(line[0..colon], "content-length") {
+            length = try std.num.parse_u64(value)
+        } else if std.text.eq_ignore_ascii_case(line[0..colon], "transfer-encoding") {
+            let chunks = bxum.ChunkDecoder.new()
+            let out = std.bytes.Bytes.new()
+            let fed = try chunks.feed(body, mut out, SSR_LIMIT)
+            if fed is .Err || !chunks.is_done() { fail Unrendered { why: "its answer broke off" } }
+            body = out.into_vec()
+        }
+    }
+    if length is .Some(n) && body.len() < n { fail Unrendered { why: "its answer broke off" } }
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        // The server says what went wrong: `{"error": "window is not defined", ..}`.
+        let text = std.text.from_utf8_lossy(body)
+        let error: Option<SsrError> = try std.json.decode<SsrError>(text)
+        let why = match error { .Some(e) => "${e.component ?? "a component"}: ${e.error}", .None => "its answer is not `200 OK`" }
+        fail Unrendered { why }
+    }
+    match try std.json.decode_bytes<Rendered>(body) { .Ok(r) => r, .Err(_) => fail Unrendered { why: "its answer is not a rendered page" } }
+}
+
+@derive(std.Json)
+priv struct SsrError { error: str, component: Option<str> }

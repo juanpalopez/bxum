@@ -1,0 +1,288 @@
+/// A page: the component to show, and its props.
+namespace bxum.inertia
+
+/// The extractor that makes pages:
+///
+///     r.get("/events", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page =>
+///         let page = inertia.render("Events/Index")
+///         page.prop("events", events)
+///         page.defer("stats", { => load_stats() })
+///         page
+///     })
+pub struct Inertia { priv visit: Visit, priv context: Context, priv url: str }
+
+/// Refused with `500` outside a [[layer]].
+impl bxum.FromRequest for Inertia {
+    fn from_request(mut req: bxum.Request) -> Inertia fails { bxum.Rejection } {
+        let context = req.extensions.get<Context>()
+            ?? fail bxum.Rejection.with((bxum.StatusCode.InternalServerError, "this route is not in a bxum.inertia.layer"))
+        Inertia { visit: visit_of(req.headers), context, url: req.original_uri().text() }
+    }
+}
+
+/// One prop of a page.
+priv struct Entry {
+    name: str,
+    options: Prop,
+    /// `.None` when it is not sent.
+    json: Option<str>,
+    /// The value of `scrollProps` for it.
+    scroll: str = "",
+    is_rescued: bool = false,
+}
+
+/// What a handler returns: the component that `component` names in the frontend, with its props.
+/// [[layer]] sends it as a document to a browser, and as JSON to the Inertia client.
+///
+/// A prop has a name without dots. One that is given a function runs it at once, or not at all when
+/// the client did not ask for the prop. Setting a prop again replaces it, a shared one too.
+pub struct Page {
+    priv component: str,
+    priv visit: Visit,
+    priv context: Context,
+    priv url: str,
+    priv entries: Vec<Entry> = [],
+    priv encrypts: bool,
+    priv clears: bool = false,
+    priv keeps_fragment: bool = false,
+    priv failure: str = "",
+}
+
+/// A page that shows `component`. `errors`, `{}` when there are none, and the shared props are in
+/// it.
+pub fn Inertia.render(i: Inertia, component: str) -> Page {
+    let context = i.context.clone()
+    let page = Page {
+        component: component.clone(),
+        visit: i.visit.clone(),
+        encrypts: context.encrypt_history,
+        context,
+        url: i.url.clone(),
+    }
+    let errors = errors_json(parse_handoff(i.context.handoff), i.visit.error_bag, i.context.all_errors)
+    page.put(Entry { name: "errors", options: Prop.new().always(), json: .Some(errors) })
+    for (name, json) in i.context.shared {
+        if !page.is_partial() || wants(page.visit, name) {
+            page.put(Entry { name: name.clone(), options: Prop.new(), json: .Some(json.clone()) })
+        }
+    }
+    page
+}
+
+/// Whether this answers a partial reload. One for another component gets the whole page.
+priv fn Page.is_partial(p: Page) -> bool { !p.visit.partial.is_empty() && p.visit.partial == p.component }
+
+/// A prop whose value is at hand.
+pub fn Page.prop<T: std.Json>(mut p: Page, name: str, value: T) {
+    let options = Prop.new()
+    let json: Option<str> = if p.sends(name, options) { .Some(std.json.encode(value)) } else { .None }
+    p.settle(Entry { name: name.clone(), options, json })
+}
+
+/// A prop that `run` computes, only when it is sent.
+pub fn Page.lazy<T: std.Json>(mut p: Page, name: str, run: () -> T from {}) { p.prop_with(name, Prop.new(), run) }
+
+/// See [[Prop.always]].
+pub fn Page.always<T: std.Json>(mut p: Page, name: str, run: () -> T from {}) { p.prop_with(name, Prop.new().always(), run) }
+
+/// See [[Prop.optional]].
+pub fn Page.optional<T: std.Json>(mut p: Page, name: str, run: () -> T from {}) { p.prop_with(name, Prop.new().optional(), run) }
+
+/// See [[Prop.deferred]].
+pub fn Page.defer<T: std.Json>(mut p: Page, name: str, run: () -> T from {}) { p.prop_with(name, Prop.new().deferred(), run) }
+
+/// A prop with [[Prop]]'s options, which `run` computes when it is sent.
+pub fn Page.prop_with<T: std.Json>(mut p: Page, name: str, move options: Prop, run: () -> T from {}) {
+    let is_sent = p.sends(name, options)
+    let json: Option<str> = if is_sent { .Some(std.json.encode(run())) } else { .None }
+    p.settle(Entry { name: name.clone(), options, json })
+}
+
+/// Like [[Page.prop_with]], for something that may fail. Then the answer is a `500`, unless the prop
+/// is [[Prop.rescued]].
+pub fn Page.try_prop<T: std.Json, E: std.Show>(mut p: Page, name: str, move options: Prop, run: () -> Result<T, E> from {}) {
+    if !p.sends(name, options) { return p.settle(Entry { name: name.clone(), options, json: .None }) }
+    match run() {
+        .Ok(value) => p.settle(Entry { name: name.clone(), options, json: .Some(std.json.encode(value)) }),
+        .Err(_) if options.is_rescued => p.put(Entry { name: name.clone(), options, json: .None, is_rescued: true }),
+        .Err(e) => p.fail_with("the prop `$name` failed: $e"),
+    }
+}
+
+/// A list the client loads page by page while the user scrolls. The prop is `{"data": [..]}`; the
+/// client adds what comes to the side it asked for.
+///
+///     page.scroll("posts", bxum.inertia.Prop.new().matching("id"), { => bxum.inertia.Scroll.numbered(posts, 2, 9) })
+pub fn Page.scroll<T: std.Json>(mut p: Page, name: str, move options: Prop, run: () -> Scroll<T> from {}) {
+    if !p.sends(name, options) {
+        options.merging = .Replace
+        return p.settle(Entry { name: name.clone(), options, json: .None })
+    }
+    let list = run()
+    let is_reset = p.visit.reset.contains(name)
+    let scroll = "{\"pageName\":${std.json.encode(list.page_name)},\"previousPage\":${scroll_page_json(list.previous)}"
+    scroll.push(",\"nextPage\":${scroll_page_json(list.next)},\"currentPage\":${scroll_page_json(list.current)},\"reset\":$is_reset}")
+    options.merging = if p.visit.prepends { .Prepend } else { .Append }
+    p.settle(Entry { name: name.clone(), options, json: .Some("{\"data\":${std.json.encode(list.items)}}"), scroll })
+}
+
+/// Has the client encrypt the page in the browser's history, or not, whatever [[Config]] says.
+pub fn Page.encrypt_history(mut p: Page, on: bool) { p.encrypts = on }
+
+/// Makes what is encrypted in the browser's history unreadable, as after a logout.
+pub fn Page.clear_history(mut p: Page) { p.clears = true }
+
+/// Keeps the `#fragment` of the address the client asked for.
+pub fn Page.preserve_fragment(mut p: Page) { p.keeps_fragment = true }
+
+/// Whether the prop is in the answer.
+priv fn Page.sends(p: Page, name: str, options: Prop) -> bool {
+    if options.loading is .Always { return true }
+    if p.is_partial() { return wants(p.visit, name) }
+    options.loading is .Eager && !p.has(name, options)
+}
+
+/// Whether the client has this once prop and is to keep it.
+priv fn Page.has(p: Page, name: str, options: Prop) -> bool {
+    options.is_once && !options.is_fresh && p.visit.is_inertia && p.visit.has_once.contains(once_key(name, options))
+}
+
+priv fn once_key(name: str, options: Prop) -> str { if options.once_key.is_empty() { name.clone() } else { options.once_key.clone() } }
+
+/// Keeps what is to be said about the prop: nothing, when a partial reload did not ask for it.
+priv fn Page.settle(mut p: Page, move e: Entry) { if e.json is .Some || !p.is_partial() { p.put(e) } }
+
+priv fn Page.put(mut p: Page, move e: Entry) {
+    if e.name.is_empty() || e.name.contains(".") { return p.fail_with("`${e.name}` cannot be the name of a prop") }
+    for i in 0..p.entries.len() {
+        if p.entries[i].name == e.name {
+            p.entries[i] = e
+            return
+        }
+    }
+    p.entries.push(e)
+}
+
+priv fn Page.fail_with(mut p: Page, why: str) { if p.failure.is_empty() { p.failure = why.clone() } }
+
+/// The page object. See https://inertiajs.com/docs/v3/core-concepts/the-protocol.
+impl bxum.IntoResponse for Page {
+    fn into_response(move x: Page) -> bxum.Response {
+        if !x.failure.is_empty() {
+            let res = bxum.Response.new(.InternalServerError)
+            res.extensions.insert(Answer { kind: .Failed, failure: "${x.component}: ${x.failure}" })
+            return res
+        }
+        let res = bxum.Response.of(std.text.into_bytes(x.to_json()).into_vec(), "application/json")
+        res.extensions.insert(Answer { kind: .Page })
+        res
+    }
+}
+
+priv fn Page.to_json(p: Page) -> str {
+    let handoff = parse_handoff(p.context.handoff)
+    let out = "{\"component\":${std.json.encode(p.component)},\"props\":{"
+    let props = Members { count: 0 }
+    for e in p.entries {
+        if e.json is .Some(json) { push_member(mut props, mut out, e.name, p.filtered(e, json)) }
+    }
+    out.push("},\"url\":${std.json.encode(p.url)},\"version\":${std.json.encode(p.context.version)}")
+    if p.encrypts { out.push(",\"encryptHistory\":true") }
+    if p.clears || handoff.clears { out.push(",\"clearHistory\":true") }
+    if p.keeps_fragment || handoff.keeps_fragment { out.push(",\"preserveFragment\":true") }
+    if handoff.flash.len() > 0 { out.push(",\"flash\":${std.json.encode(handoff.flash)}") }
+    p.push_labels(mut out)
+    out.push("}")
+    out
+}
+
+/// Writes the members of an object, with commas between them.
+priv struct Members { count: u64 }
+
+priv fn push_member(mut m: Members, mut out: str, name: str, json: str) {
+    if m.count > 0 { out.push(",") }
+    m.count += 1
+    out.push(std.json.encode(name))
+    out.push(":")
+    out.push(json)
+}
+
+/// The value of a prop, less the parts of it a partial reload leaves out with names such as
+/// `auth.user`.
+priv fn Page.filtered(p: Page, e: Entry, json: str) -> str {
+    if !p.is_partial() || e.options.loading is .Always { return json.clone() }
+    let is_partly = p.visit.except.any({ x => x != e.name && is_within(x, e.name) }) || !wants_all(p.visit, e.name)
+    if !is_partly { return json.clone() }
+    match try std.json.Value.parse(json) { .Ok(v) => without_unwanted(v, e.name, p.visit).encode(), .Err(_) => json.clone() }
+}
+
+priv fn without_unwanted(v: std.json.Value, path: str, visit: Visit) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let kept_keys = std.buf.new<str>()
+    let kept_values = std.buf.new<std.json.Value>()
+    for i in 0..keys.len() {
+        let below = "$path.${keys.get(i)}"
+        if wants(visit, below) {
+            kept_keys.push(keys.get(i).clone())
+            kept_values.push(without_unwanted(values.get(i), below, visit))
+        }
+    }
+    .Object { keys: kept_keys, values: kept_values }
+}
+
+/// The fields that say how the client treats the props.
+priv fn Page.push_labels(p: Page, mut out: str) {
+    let is_partial = p.is_partial()
+    let shared = ["errors"].to_vec()
+    for (name, _) in p.context.shared { shared.push(name.clone()) }
+    out.push(",\"sharedProps\":${std.json.encode(shared)}")
+    let append: Vec<str> = []
+    let prepend: Vec<str> = []
+    let deep: Vec<str> = []
+    let match_on: Vec<str> = []
+    let deferred = Map.new<str, Vec<str>>()
+    let rescued: Vec<str> = []
+    let scroll = ""
+    let scrolls = Members { count: 0 }
+    let once = ""
+    let onces = Members { count: 0 }
+    for e in p.entries {
+        let o = e.options
+        if e.is_rescued {
+            rescued.push(e.name.clone())
+            continue
+        }
+        if e.json is .None && o.loading is .Deferred && !p.has(e.name, o) {
+            let names = deferred.lookup(o.group) ?? []
+            names.push(e.name.clone())
+            deferred.insert(o.group.clone(), names)
+        }
+        if !e.scroll.is_empty() { push_member(mut scrolls, mut scroll, e.name, e.scroll) }
+        if is_partial && !wants_all(p.visit, e.name) { continue }
+        if o.is_once {
+            let expires = match o.expires_in_s { .Some(s) => "${(p.context.now_ms / 1000).saturating_add(s).saturating_mul(1000)}", .None => "null" }
+            push_member(mut onces, mut once, once_key(e.name, o), "{\"prop\":${std.json.encode(e.name)},\"expiresAt\":$expires}")
+        }
+        if o.merging is .Replace || p.visit.reset.contains(e.name) { continue }
+        let at = if e.scroll.is_empty() { e.name.clone() } else { "${e.name}.data" }
+        for field in o.match_on { match_on.push("$at.$field") }
+        match o.merging {
+            .Append => append.push(at),
+            .Prepend => prepend.push(at),
+            .Deep => deep.push(at),
+            .Replace => {},
+        }
+    }
+    push_names(mut out, "mergeProps", append)
+    push_names(mut out, "prependProps", prepend)
+    push_names(mut out, "deepMergeProps", deep)
+    push_names(mut out, "matchPropsOn", match_on)
+    push_names(mut out, "rescuedProps", rescued)
+    if deferred.len() > 0 { out.push(",\"deferredProps\":${std.json.encode(deferred)}") }
+    if !scroll.is_empty() { out.push(",\"scrollProps\":{$scroll}") }
+    if !once.is_empty() { out.push(",\"onceProps\":{$once}") }
+}
+
+priv fn push_names(mut out: str, field: str, names: Vec<str>) {
+    if !names.is_empty() { out.push(",\"$field\":${std.json.encode(names)}") }
+}

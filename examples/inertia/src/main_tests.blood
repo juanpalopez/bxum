@@ -1,0 +1,36 @@
+namespace inertia
+
+/// The page object that the Inertia client gets for `req`.
+@inline
+fn visit(move req: bxum.Request, store: std.sync.Mutex<Store>) -> bxum.Response needs { bxum.inertia.Rendering, std.sys.Fs } fails { bxum.RouteError } {
+    let config = bxum.inertia.Config.new(bxum.inertia.Assets.vite_dev("http://localhost:5173", "src/main.tsx"))
+    bxum.oneshot(req.with_header("x-inertia", "true"), { mut r => app(mut r, config, "assets", store) })?
+}
+
+fn submit(body: str) -> bxum.Request {
+    bxum.Request.new(.Post, "/events").with_header("content-type", "application/json").with_body(body)
+}
+
+test "events: created, shown and deleted" {
+    provide { std.sys.Host } {
+        let store = std.sync.Mutex.new(Store.new())
+        defer { let _ = std.sync.Mutex.into_inner(move store) }
+        let created = visit(submit("{\"title\":\" Picnic \",\"place\":\"Faro\"}"), store)?
+        assert created.headers.get("location") == .Some("/events/3")
+        assert visit(bxum.Request.new(.Get, "/events/3"), store)?.text().contains("\"event\":{\"id\":3,\"title\":\"Picnic\",\"place\":\"Faro\"}")
+        assert visit(bxum.Request.new(.Delete, "/events/3"), store)?.status == .SeeOther
+        let gone = visit(bxum.Request.new(.Get, "/events/3"), store)?
+        assert gone.status == .NotFound
+        assert gone.text().contains("\"component\":\"Missing\"")
+    }
+}
+
+test "events: a form that is not filled in creates nothing" {
+    provide { std.sys.Host } {
+        let store = std.sync.Mutex.new(Store.new())
+        defer { let _ = std.sync.Mutex.into_inner(move store) }
+        let res = visit(submit("{\"title\":\"\",\"place\":\" \"}"), store)?
+        assert res.headers.get("location") == .Some("/")
+        assert store.with { mut s => s.events.len() } == 2
+    }
+}

@@ -1,0 +1,85 @@
+namespace bxum.inertia
+
+/// Takes one connection, reads its request, answers `answer` after `pause_ms`, and gives back the
+/// request.
+priv fn answer_once(listener: std.os.Fd, answer: str, pause_ms: u64) -> str needs { std.sys.Net, std.tasks.Tasks } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return "" }
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\"version\":\"v1\"") {
+        let more = (try std.sys.Net.recv_upto(fd, mut got, 65_536)).ok() ?? 0
+        if more == 0 { break }
+    }
+    if pause_ms > 0 { let _ = try std.tasks.sleep(std.time.Duration { ns: (pause_ms * 1_000_000).to_i64() }) }
+    let _ = try std.sys.Net.send(fd, answer)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// The document of a page rendered by a server that says `answer`, and what the server was asked.
+priv fn rendered_by(answer: str, pause_ms: u64) -> (str, str) needs { Rendering, std.tasks.Tasks } fails { std.sys.IoError, bxum.RouteError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+    let server = SsrServer { addresses: [std.sys.SocketAddr.localhost(port)].to_vec(), host: "127.0.0.1:$port", path: "/render", timeout_ns: 200_000_000 }
+    let config = Config { ssr: .Some(server), ..built() }
+    let out = scope {
+        let asked = fork { answer_once(listener, answer, pause_ms) }
+        let res = try bxum.oneshot(browser("/"), { mut r => events(mut r, config) })
+        let asked = asked.join_ok()
+        (res?.text(), asked)
+    }
+    out
+}
+
+const RENDERED: str = "{\"head\":[\"<title>Hi</title>\"],\"body\":\"<main>Rendered <!--inertia-head--></main>\"}"
+
+test "ssr: the page is what the server made of it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (text, asked) = rendered_by("HTTP/1.1 200 OK\r\nContent-Length: ${RENDERED.len()}\r\n\r\n$RENDERED", 0)?
+        assert text.contains("<script src=\"/app.js\"></script>\n<title>Hi</title>\n</head>")
+        assert text.contains("<body>\n<main>Rendered <!--inertia-head--></main>\n</body>")
+        assert !text.contains("data-page")
+        assert asked.starts_with("POST /render HTTP/1.1\r\nhost: 127.0.0.1:")
+        assert asked.contains("content-type: application/json\r\n")
+        assert asked.contains("{\"component\":\"Home\",\"props\":{\"errors\":{}")
+    }
+}
+
+test "ssr: an answer in chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let half = RENDERED.len() / 2
+        let chunks = "${std.text.fmt_hex_u64(half, 1)}\r\n${RENDERED[0..half]}\r\n${std.text.fmt_hex_u64(RENDERED.len() - half, 1)}\r\n${RENDERED[half..]}\r\n0\r\n\r\n"
+        let (text, _) = rendered_by("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n$chunks", 0)?
+        assert text.contains("<main>Rendered")
+    }
+}
+
+test "ssr: without a good answer the page goes out to be rendered by the browser" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (answer, pause_ms) in [
+            ("HTTP/1.1 500 Internal Server Error\r\ncontent-length: 34\r\n\r\n{\"error\":\"window is not defined\"}", 0u64),
+            ("HTTP/1.1 200 OK\r\ncontent-length: 4\r\n\r\nnull", 0),
+            ("HTTP/1.1 200 OK\r\ncontent-length: 4000\r\n\r\n$RENDERED", 0),
+            ("HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\nff\r\nabc", 0),
+            ("garbage", 0),
+            ("", 0),
+            ("HTTP/1.1 200 OK\r\n\r\n$RENDERED", 600),
+        ] {
+            let (text, _) = rendered_by(answer, pause_ms)?
+            assert text.contains("<script data-page=\"app\"")
+            assert text.contains("<div id=\"app\"></div>")
+        }
+    }
+}
+
+test "ssr: nothing listens" {
+    provide { std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), .{})?
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+        std.sys.Net.close_quiet(move listener)
+        let config = built().with_ssr_at("http://localhost:$port")?
+        let res = bxum.oneshot(browser("/"), { mut r => events(mut r, config) })?
+        assert res.status == .Ok
+        assert res.text().contains("<script data-page=\"app\"")
+    }
+}

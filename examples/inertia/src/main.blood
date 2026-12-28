@@ -1,0 +1,111 @@
+/// Pages of ilha components, or React's, with their routes and data here and no API between them.
+/// The frontend is in `ui`, and the same in React in `ui-react`. Build it, then run this from the root
+/// of the repository:
+///
+///     (cd examples/inertia/ui && npm install && npm run build)
+///     blood run inertia.main
+///
+///     curl localhost:3000                                         # a document
+///     curl -H 'x-inertia: true' localhost:3000/events/1           # 409: which version do you have?
+///
+/// `UI=examples/inertia/ui-react` takes React's. To work on the pages, run `npm run dev` there and set
+/// `VITE=http://localhost:5173`: changes show at once. With `SSR=1`, Node.js renders the first page;
+/// without `VITE`, run `npm run ssr` for that.
+namespace inertia
+
+/// As the pages know it, in `ui/src/types.ts`.
+@derive(std.Json, Eq, Show)
+struct Event { id: u64, title: str, place: str }
+
+@derive(std.Json)
+struct Stats { events: u64, places: u64 }
+
+@derive(std.Json)
+struct NewEvent { title: str, place: str }
+
+pub struct Store { events: Vec<Event>, last_id: u64 }
+
+pub fn Store.new() -> Store {
+    Store { events: [Event { id: 1, title: "Launch party", place: "Lisbon" }, Event { id: 2, title: "Reading group", place: "Porto" }].to_vec(), last_id: 2 }
+}
+
+fn index(inertia: bxum.inertia.Inertia, store: std.sync.Mutex<Store>) -> bxum.inertia.Page {
+    let page = inertia.render("Events/Index")
+    page.prop("events", store.with { mut s => s.events.clone() })
+    // The browser asks for these once it shows the rest.
+    page.defer("stats", { => count(store) })
+    page
+}
+
+fn count(store: std.sync.Mutex<Store>) -> Stats {
+    store.with { mut s =>
+        let places = Set.new<str>()
+        for e in s.events { places.insert(e.place.clone()) }
+        Stats { events: s.events.len(), places: places.len() }
+    }
+}
+
+fn create(form: NewEvent, store: std.sync.Mutex<Store>) -> bxum.inertia.Redirect {
+    let title = form.title.trim().clone()
+    let place = form.place.trim().clone()
+    let errors = bxum.inertia.Errors.new()
+    if title.is_empty() { errors.add("title", "Give it a title.") }
+    if place.is_empty() { errors.add("place", "Say where it is.") }
+    if !errors.is_empty() { return bxum.inertia.back().with_errors(errors) }
+    let message = "$title is on."
+    let id = store.with { mut s =>
+        s.last_id += 1
+        s.events.push(Event { id: s.last_id, title, place })
+        s.last_id
+    }
+    bxum.inertia.redirect("/events/$id").with_flash("message", message)
+}
+
+fn show(inertia: bxum.inertia.Inertia, id: u64, store: std.sync.Mutex<Store>) -> (bxum.StatusCode, bxum.inertia.Page) {
+    let found = store.with { mut s => [e.clone() for e in s.events if e.id == id] }
+    if found.is_empty() { return missing(inertia) }
+    let page = inertia.render("Events/Show")
+    page.prop("event", found[0])
+    (.Ok, page)
+}
+
+fn missing(inertia: bxum.inertia.Inertia) -> (bxum.StatusCode, bxum.inertia.Page) { (.NotFound, inertia.render("Missing")) }
+
+fn remove(id: u64, store: std.sync.Mutex<Store>) -> bxum.inertia.Redirect {
+    store.with { mut s => s.events.retain({ e => e.id != id }) }
+    bxum.inertia.redirect("/").with_flash("message", "Deleted.")
+}
+
+pub fn app(mut r: bxum.Router, config: bxum.inertia.Config, assets: str, store: std.sync.Mutex<Store>) needs { bxum.inertia.Rendering, std.sys.Fs } {
+    bxum.layers.serve_dir(mut r, "/assets", assets)
+    bxum.inertia.layer(mut r, config) { mut r =>
+        r.get("/", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page => index(inertia, store) })
+        r.get("/events/new", { (inertia: bxum.inertia.Inertia) -> bxum.inertia.Page => inertia.render("Events/New") })
+        r.post("/events", { (form: bxum.Json<NewEvent>) -> bxum.inertia.Redirect => create(form.value, store) })
+        r.get2("/events/{id}", { (inertia: bxum.inertia.Inertia, id: bxum.Path<u64>) -> (bxum.StatusCode, bxum.inertia.Page) => show(inertia, id.value, store) })
+        r.delete("/events/{id}", { (id: bxum.Path<u64>) -> bxum.inertia.Redirect => remove(id.value, store) })
+        r.fallback({ (inertia: bxum.inertia.Inertia) -> (bxum.StatusCode, bxum.inertia.Page) => missing(inertia) })
+    }
+}
+
+/// The frontend that the environment asks for.
+fn config(dist: str) -> bxum.inertia.Config needs { std.sys.Env, std.sys.Fs } fails { bxum.inertia.ConfigError } {
+    let entry = "src/main.tsx"
+    let assets = match std.sys.Env.var("VITE") {
+        .Some(origin) => bxum.inertia.Assets.vite_dev(origin, entry),
+        .None => bxum.inertia.Assets.vite(dist, entry)?,
+    }
+    let config = bxum.inertia.Config.new(if dist.contains("react") { assets.with_react() } else { assets })
+    if std.sys.Env.var("SSR") is .Some { config.with_ssr()? } else { config }
+}
+
+pub fn main() needs { bxum.server.Peers } fails { bxum.server.ServeError, bxum.inertia.ConfigError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ui = std.sys.Env.var("UI") ?? "examples/inertia/ui"
+        let dist = "$ui/dist/client"
+        let config = config(dist)?
+        let store = std.sync.Mutex.new(Store.new())
+        defer { let _ = std.sync.Mutex.into_inner(move store) }
+        bxum.server.serve(3000, { mut r => app(mut r, config, "$dist/assets", store) })?
+    }
+}

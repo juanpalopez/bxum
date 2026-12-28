@@ -1,0 +1,195 @@
+/// The rules of the protocol around the handlers, and the props all pages share.
+namespace bxum.inertia
+
+/// What [[layer]] needs, for server-side rendering and for the log. `std.sys.Host` has it all.
+pub bundle Rendering = { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio }
+
+/// Makes `routes` an Inertia app: their handlers take [[Inertia]] and answer with a [[Page]] or a
+/// [[Redirect]]. Other answers pass through, so files and an API may be in it as well.
+pub fn layer(mut r: bxum.Router, config: Config, routes: (mut bxum.Router) -> ()) needs { Rendering } {
+    r.layer_with(config, inertia_layer, routes)
+}
+
+/// Collects shared props (see [[share]]).
+pub struct Shared { priv props: Vec<(str, str)> }
+
+/// A prop of every page. One of the same name that a page sets itself wins.
+pub fn Shared.prop<T: std.Json>(mut s: Shared, name: str, value: T) {
+    s.props.retain({ p => p.0 != name })
+    s.props.push((name.clone(), std.json.encode(value)))
+}
+
+/// Adds props to every page of `routes`, such as who is logged in. `add` runs for each request, so
+/// keep it cheap. It belongs inside [[layer]].
+///
+///     bxum.inertia.share(mut r, { req, mut shared => shared.prop("user", user_of(req)) }) { mut r => .. }
+pub fn share(mut r: bxum.Router, add: (bxum.Request, mut Shared) -> () from {}, routes: (mut bxum.Router) -> ()) {
+    r.map_request({ (mut req: bxum.Request) -> Result<(), bxum.Response> =>
+        if req.extensions.get<Context>() is .Some(context) {
+            let shared = Shared { props: context.shared }
+            add(req, mut shared)
+            req.extensions.insert(Context { shared: shared.props, ..context })
+        }
+        .Ok(())
+    }, routes)
+}
+
+priv fn inertia_layer(c: Config, mut req: bxum.Request, next: (mut bxum.Request) -> bxum.Response) -> bxum.Response needs { Rendering } {
+    let is_inertia = req.headers.contains("x-inertia")
+    if is_inertia && req.method is .Get && header_text(req.headers, "x-inertia-version") != c.version {
+        // The client has old scripts: it loads the page anew, and what was handed over stays for that.
+        return bxum.Response.new(.Conflict)
+            .with_header("x-inertia-location", req.original_uri().text())
+            .with_header("x-inertia-version", c.version)
+            .with_header("vary", "X-Inertia")
+    }
+    let cookie = read_cookie(req.headers)
+    let visitor = Visitor {
+        is_inertia,
+        is_prefetch: is_prefetch(req.headers),
+        is_secure: header_text(req.headers, "x-forwarded-proto") == "https",
+        changes: req.method.as_str() is "PUT" | "PATCH" | "DELETE" | "QUERY",
+        came_from: referer_path(req.headers),
+        had_cookie: cookie is .Some,
+        handoff: cookie ?? "",
+    }
+    req.extensions.insert(Context {
+        version: c.version.clone(),
+        encrypt_history: c.encrypt_history,
+        all_errors: c.all_errors,
+        now_ms: std.num.max(std.sys.Clock.wall().ns, 0).to_u64() / 1_000_000,
+        handoff: visitor.handoff.clone(),
+        shared: [],
+    })
+    let res = next(mut req)
+    vary(mut res)
+    let answer = res.extensions.get<Answer>() ?? Answer { kind: .Other }
+    match answer.kind {
+        .Page => page_response(c, visitor, move res),
+        .Failed => {
+            std.sys.Stdio.eprintln("bxum.inertia: ${answer.failure}")
+            res
+        },
+        .Redirect | .Back | .External | .Other => other_response(visitor, answer, move res),
+    }
+}
+
+/// What the layer remembers of a request while the handler has it.
+priv struct Visitor {
+    is_inertia: bool,
+    is_prefetch: bool,
+    is_secure: bool,
+    /// The method is one after which a browser would repeat it at the new location of a `302`.
+    changes: bool,
+    came_from: str,
+    had_cookie: bool,
+    handoff: str,
+}
+
+priv fn is_prefetch(headers: bxum.HeaderMap) -> bool {
+    std.text.eq_ignore_ascii_case(header_text(headers, "purpose"), "prefetch")
+        || std.text.eq_ignore_ascii_case(header_text(headers, "sec-purpose"), "prefetch")
+}
+
+/// The path and query of the `Referer`, or `/` when it is not a page of this host.
+priv fn referer_path(headers: bxum.HeaderMap) -> str {
+    let referer = header_text(headers, "referer")
+    let scheme = std.bytes.find(referer, 0, referer.len(), "://")
+    if scheme == referer.len() { return "/" }
+    let from = scheme + 3
+    let end = std.bytes.find_byte(referer, from, referer.len(), '/')
+    if referer[from..end] != header_text(headers, "host") || end == referer.len() { return "/" }
+    let path = referer[end..std.bytes.find_byte(referer, end, referer.len(), '#')]
+    // `//host` and `/\host` would name another host.
+    if path.len() > 1 && (path.byte(1) == '/' || path.byte(1) == '\\') { return "/" }
+    path.clone()
+}
+
+priv fn vary(mut res: bxum.Response) {
+    for value in res.headers.get_all("vary") {
+        for name in std.text.split_views(value, ",") { if std.text.eq_ignore_ascii_case(std.text.trim_view(name), "x-inertia") { return } }
+    }
+    res.headers.append("vary", "X-Inertia")
+}
+
+/// The page object as JSON for the client, or in a document for a browser.
+priv fn page_response(c: Config, v: Visitor, move res: bxum.Response) -> bxum.Response needs { Rendering } {
+    hand_over(mut res, Handoff {}, v.had_cookie, v.is_secure)
+    if v.is_inertia { return res.with_header("x-inertia", "true") }
+    let page = script_safe(res.text())
+    let head = c.tags.clone()
+    let body = "<script data-page=\"app\" type=\"application/json\">$page</script><div id=\"app\"></div>"
+    if c.ssr is .Some(server) {
+        match try render_remotely(server, page) {
+            .Ok(done) => {
+                for tag in done.head {
+                    head.push(tag)
+                    head.push("\n")
+                }
+                body = done.body
+            },
+            .Err(e) => std.sys.Stdio.eprintln("bxum.inertia: a page went out without server-side rendering: ${e.why}"),
+        }
+    }
+    let document = "${c.document[0]}$head${c.document[1]}$body${c.document[2]}"
+    res.body = .Bytes { bytes: std.text.into_bytes(document).into_vec() }
+    res.headers.insert("content-type", "text/html; charset=utf-8")
+    res
+}
+
+/// JSON that means the same but cannot end the script element it is in, or begin a comment there.
+priv fn script_safe(json: str) -> str {
+    let out = str.with_capacity(json.len())
+    let done: u64 = 0
+    for i in 0..json.len() {
+        let (escaped, len) = match json.byte(i) {
+            '<' => ("\\u003c", 1u64),
+            '>' => ("\\u003e", 1u64),
+            '&' => ("\\u0026", 1u64),
+            _ => continue,
+        }
+        out.push(json[done..i])
+        out.push(escaped)
+        done = i + len
+    }
+    out.push(json[done..])
+    out
+}
+
+priv fn is_redirect(status: bxum.StatusCode) -> bool {
+    match status.as_u16() { 301 | 302 | 303 | 307 | 308 => true, _ => false }
+}
+
+priv fn other_response(v: Visitor, answer: Answer, move res: bxum.Response) -> bxum.Response {
+    if answer.kind is .Back { res.headers.insert("location", v.came_from) }
+    let is_empty = match res.body { .Empty => true, .Bytes { bytes } => bytes.is_empty(), .File { .. } | .Stream => false }
+    if v.is_inertia && res.status is .Ok && is_empty {
+        // A handler that only did something: the client has to end up on a page.
+        res.status = .SeeOther
+        res.headers.insert("location", v.came_from)
+    }
+    let handoff = parse_handoff(answer.handoff)
+    let old = parse_handoff(v.handoff)
+    if is_redirect(res.status) {
+        for (name, value) in move old.flash.entries() { if !handoff.flash.contains(name) { handoff.flash.insert(name, value) } }
+    }
+    // Only a page uses these up.
+    handoff.clears = handoff.clears || old.clears
+    handoff.keeps_fragment = handoff.keeps_fragment || old.keeps_fragment
+    hand_over(mut res, handoff, v.had_cookie, v.is_secure)
+    if !v.is_inertia || !is_redirect(res.status) { return res }
+    if res.status is .Found && v.changes { res.status = .SeeOther }
+    let to = header_text(res.headers, "location")
+    let field = if answer.kind is .External {
+        "x-inertia-location"
+    } else if to.contains("#") && !v.is_prefetch {
+        // The browser would follow it and lose the fragment.
+        "x-inertia-redirect"
+    } else {
+        return res
+    }
+    res.status = .Conflict
+    res.headers.remove("location")
+    res.headers.insert(field, to)
+    res
+}
