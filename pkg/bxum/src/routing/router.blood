@@ -110,7 +110,8 @@ pub const DEFAULT_BODY_LIMIT: u64 = 2_097_152
 pub linear struct Router {
     /// Whether this run learns the routes into `table`, rather than answers a request.
     priv is_collecting: bool,
-    priv table: RouteTable = RouteTable {},
+    /// One table, or none while a request is answered.
+    priv table: Vec<RouteTable> = [],
     priv want: RoutePlace = RoutePlace {},
     priv miss: Option<Miss> = .None,
     priv is_fallback: bool = false,
@@ -145,12 +146,13 @@ priv struct ScopeMark { next_scope: u32, next_leaf: u32, body_limit: u64, miss_d
 pub fn RouteTable.build(app: (mut Router) -> ()) -> RouteTable from {} fails { RouteError } {
     let r = Router {
         is_collecting: true,
-        table: RouteTable { tree: PathTree.new(), prefixes: PathTree.new() },
+        table: [RouteTable { tree: PathTree.new(), prefixes: PathTree.new() }],
         req: empty_request(),
     }
     app(mut r)
     r.close_scope(false)
-    let Router { table, wire, turn, .. } = move r
+    let Router { table: tables, wire, turn, .. } = move r
+    let table = std.mem.replace(mut tables[0], RouteTable {})
     wire.forget()
     release_turns(move turn)
     if table.error is .Some(e) { fail e.clone() }
@@ -347,7 +349,7 @@ pub fn RouteMatch.stream(m: RouteMatch, mut req: Request, move wire: Wire, app: 
 
 /// The router that runs what follows the head of an answer.
 priv fn streaming_router(m: RouteMatch, mut req: Request) -> Router {
-    if req.original is .Some(u) { req.uri = u.clone() }
+    if req.original is .Some(u) { req.uri = u.get() }
     let own = m.clone()
     let r = own.router(mut req)
     r.is_streaming = true
@@ -392,7 +394,7 @@ priv fn take_answer(mut r: Router) -> Response { r.take_out() }
 /// Makes [[RouteTable.build]] fail with `reason`: how a middleware refuses options that cannot
 /// work, when the server starts and not at the first request.
 pub fn Router.refuse(mut r: Router, reason: str) {
-    if r.is_collecting { r.table.fail_once(.BadPattern { pattern: r.prefix.clone(), reason: reason.clone() }) }
+    if r.is_collecting { r.table[0].fail_once(.BadPattern { pattern: r.prefix.clone(), reason: reason.clone() }) }
 }
 
 /// Counts a route. While collecting, puts it in the table; while answering, says whether it is
@@ -402,23 +404,23 @@ priv fn reaches_route(mut r: Router, methods: MethodFilter, path: str) -> bool {
     r.next_leaf += 1
     if !r.is_collecting { return r.is_wanted(leaf) }
     if !path.starts_with("/") {
-        r.table.fail_once(.BadPattern { pattern: path.clone(), reason: "it must start with `/`" })
+        r.table[0].fail_once(.BadPattern { pattern: path.clone(), reason: "it must start with `/`" })
         return false
     }
     let e = r.endpoint(methods, leaf)
-    r.table.add(join_path(r.prefix, path), move e)
+    r.table[0].add(join_path(r.prefix, path), move e)
     false
 }
 
 priv fn Router.endpoint(mut r: Router, methods: MethodFilter, leaf: u32) -> RouteEndpoint {
-    r.table.count += 1
+    r.table[0].count += 1
     RouteEndpoint {
         methods,
         place: RoutePlace { scopes: r.scopes.clone(), leaf },
         body_limit: r.body_limit,
         miss_depth: r.miss_depth ?? r.scopes.len(),
         kind: r.names,
-        index: r.table.count,
+        index: r.table[0].count,
     }
 }
 
@@ -473,7 +475,7 @@ priv fn Router.enter(mut r: Router) -> Option<ScopeMark> {
 }
 
 priv fn Router.close_scope(mut r: Router, is_layer: bool) {
-    r.table.shapes.push(ScopeShape { scopes: r.scopes.clone(), is_layer, leaves: r.next_leaf, children: r.next_scope })
+    r.table[0].shapes.push(ScopeShape { scopes: r.scopes.clone(), is_layer, leaves: r.next_leaf, children: r.next_scope })
 }
 
 priv fn Router.leave(mut r: Router, mark: ScopeMark, is_layer: bool = false) {
@@ -526,7 +528,7 @@ pub fn Router.nest(mut r: Router, prefix: str, routes: (mut Router) -> ()) {
         } else if prefix.contains("{*") {
             "nested routes cannot contain wildcards (*)"
         } else { "" }
-        if !reason.is_empty() { r.table.fail_once(.BadPattern { pattern: prefix.clone(), reason }) }
+        if !reason.is_empty() { r.table[0].fail_once(.BadPattern { pattern: prefix.clone(), reason }) }
     }
     let outer = std.mem.replace(mut r.prefix, "")
     r.prefix = join_path(outer, prefix)
@@ -600,7 +602,7 @@ priv fn Router.reaches_fallback(mut r: Router, is_wrong_method: bool) -> bool {
     r.next_leaf += 1
     if !r.is_collecting { return r.is_wanted(leaf) }
     let e = r.endpoint(MethodFilter.ANY, leaf)
-    r.table.add_fallback(r.prefix, move e, is_wrong_method)
+    r.table[0].add_fallback(r.prefix, move e, is_wrong_method)
     false
 }
 
@@ -707,8 +709,8 @@ pub fn Router.tunnel<A: FromRequest>(mut r: Router, head: A -> Response from {},
     let leaf = r.next_leaf
     r.next_leaf += 1
     if r.is_collecting {
-        if r.table.tunnel is .Some { return r.table.fail_once(.Overlap { pattern: "CONNECT", methods: "CONNECT" }) }
-        r.table.tunnel = .Some(r.endpoint(MethodFilter.CONNECT, leaf))
+        if r.table[0].tunnel is .Some { return r.table[0].fail_once(.Overlap { pattern: "CONNECT", methods: "CONNECT" }) }
+        r.table[0].tunnel = .Some(r.endpoint(MethodFilter.CONNECT, leaf))
     } else if r.is_wanted(leaf) {
         answer_stream(mut r, head, body)
     }

@@ -14,9 +14,9 @@ pub linear struct Wire {
     priv is_mute: bool = false,
     priv is_broken: bool = false,
     /// What [[Wire.start]] still has to send.
-    priv late: Option<LateHead> = .None,
+    priv late: Option<Box<LateHead>> = .None,
     /// The head that a wire in memory was started with.
-    priv started: Option<Response> = .None,
+    priv started: Option<Box<Response>> = .None,
 }
 
 /// What a server has ready of a head that the handler sends itself, with [[Wire.start]].
@@ -75,20 +75,24 @@ pub fn Wire.write(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
 }
 
 /// For a server: has the handler send the head.
-pub fn Wire.expect_start(mut w: Wire, move head: LateHead) { w.late = .Some(head) }
+pub fn Wire.expect_start(mut w: Wire, move head: LateHead) { w.late = .Some(Box.new(head)) }
 
 /// Whether the head is still to be sent.
 pub fn Wire.is_expecting_start(w: Wire) -> bool { w.late is .Some }
 
 /// The head that a wire in memory was started with.
-priv fn take_started(mut w: Wire) -> Option<Response> { std.mem.take(mut w.started) }
+priv fn take_started(mut w: Wire) -> Option<Response> {
+    let .Some(res) = std.mem.take(mut w.started) else { return .None }
+    .Some(res.take())
+}
 
 /// Sends the head of the response, in a [[Router.respond]] handler, and its body if that is in
 /// memory; [[Wire.write]] sends more of it. Fields that frame the message are left to the server, so
 /// a head that came from another server can be passed on as it is. Only the first call counts.
 /// Returns whether the peer still takes data.
 pub fn Wire.start(mut w: Wire, move res: Response) -> bool needs { std.sys.Net } {
-    let .Some(late) = std.mem.take(mut w.late) else { return !w.is_broken }
+    let .Some(boxed) = std.mem.take(mut w.late) else { return !w.is_broken }
+    let late = boxed.take()
     if res.headers.is_refused() || res.status.as_u16() < 200 { res = Response.new(.InternalServerError) }
     let Response { status, headers, body, .. } = move res
     let has_no_body = late.is_head || status is .NoContent | .NotModified
@@ -111,7 +115,7 @@ pub fn Wire.start(mut w: Wire, move res: Response) -> bool needs { std.sys.Net }
     }
     w.is_mute = has_no_body
     if w.fd is .None {
-        w.started = .Some(Response { status, headers: kept })
+        w.started = .Some(Box.new(Response { status, headers: kept }))
     } else {
         w.is_chunked = !has_no_body && late.version is .Http11
         if w.is_chunked { out.push_str("transfer-encoding: chunked\r\n") }

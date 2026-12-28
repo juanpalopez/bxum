@@ -169,6 +169,21 @@ priv fn parse_target(method: bxum.Method, target: [u8]) -> (bxum.Uri, Option<str
     (uri, .Some(text[scheme_end..auth_end].clone()))
 }
 
+/// A field name in lower case, or `.None` if it is no token.
+priv fn field_name(name: [u8]) -> Option<str> {
+    let lower = [0u8; 32]
+    if name.len() > 32 {
+        for b in name { if !bxum.is_token_byte(b) { return .None } }
+        return .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(name)))
+    }
+    for i in 0..name.len() {
+        let b = name[i]
+        if !bxum.is_token_byte(b) { return .None }
+        lower[i] = if b >= 'A' && b <= 'Z' { b | 32 } else { b }
+    }
+    (try std.bytes.to_str(lower[0..name.len()])).ok()
+}
+
 /// Parses a whole head, `buf[start..end]` of [[find_head_end]].
 priv fn parse_head(head: [u8], limits: HeadLimits) -> ParsedHead fails { HeadError } {
     let line_end = std.bytes.find_byte(head, 0, head.len(), '\n')
@@ -196,17 +211,14 @@ priv fn parse_head(head: [u8], limits: HeadLimits) -> ParsedHead fails { HeadErr
         let colon = std.bytes.find_byte(line, 0, line.len(), ':')
         if colon == line.len() || colon == 0 { fail bad_request("malformed header line") }
         let name = line[0..colon]
-        for b in name { if !bxum.is_token_byte(b) { fail bad_request("malformed header name") } }
+        let name_text = field_name(name) ?? fail bad_request("malformed header name")
         let value = trim_ows(line[colon + 1..])
         if !bxum.is_field_value(value) { fail bad_request("control byte in a header value") }
         let value_text = (try std.bytes.to_str(value)).ok() ?? fail bad_request("header value is not UTF-8")
         if headers.len() >= limits.max_headers { fail HeadError { status: .HeaderFieldsTooLarge, reason: "too many headers" } }
-        let name_text = std.text.from_utf8_lossy(name)
-        if name.len() < 4 || name.len() > 17 {
-            // None of those below.
-        } else if is_word(name, "host") {
+        if name_text == "host" {
             hosts += 1
-        } else if is_word(name, "content-length") {
+        } else if name_text == "content-length" {
             let bad = false
             let differs = false
             each_element(value) { item =>
@@ -221,7 +233,7 @@ priv fn parse_head(head: [u8], limits: HeadLimits) -> ParsedHead fails { HeadErr
             if bad { fail bad_request("malformed content-length") }
             if differs { fail bad_request("content-length values differ") }
             if length is .None { fail bad_request("empty content-length") }
-        } else if is_word(name, "transfer-encoding") {
+        } else if name_text == "transfer-encoding" {
             // An empty value counts too: another parser may take it for a coding.
             has_coding = true
             let unknown = false
@@ -232,18 +244,18 @@ priv fn parse_head(head: [u8], limits: HeadLimits) -> ParsedHead fails { HeadErr
             }
             if unknown { fail HeadError { status: .NotImplemented, reason: "unsupported transfer coding" } }
             if repeated { fail bad_request("chunked applied twice") }
-        } else if is_word(name, "connection") {
+        } else if name_text == "connection" {
             each_element(value) { item =>
                 if is_word(item, "close") { close = true } else if is_word(item, "keep-alive") { keep_alive = true }
             }
-        } else if is_word(name, "expect") && version is .Http11 {
+        } else if name_text == "expect" && version is .Http11 {
             if is_word(value, "100-continue") {
                 expect_continue = true
             } else if !value.is_empty() {
                 fail HeadError { status: .ExpectationFailed, reason: "unsupported expectation" }
             }
         }
-        headers.append_checked(name_text, value_text)
+        headers.append_checked(move name_text, move value_text)
     }
     if hosts > 1 || (hosts == 0 && version is .Http11) { fail bad_request("a request needs exactly one host") }
     if has_coding && version is .Http10 { fail bad_request("transfer coding in an HTTP/1.0 request") }
@@ -286,7 +298,7 @@ priv fn is_bodyless(status: bxum.StatusCode) -> bool {
 }
 
 /// Writes a response head into `out`: the status line, the fields of `headers` except those that
-/// frame the message, which come from `framing`, `close` and `date`.
+/// frame the message, which come from `framing`, `close` and `date_line`.
 priv fn write_head(
     mut out: std.bytes.Bytes,
     version: bxum.Version,
@@ -294,13 +306,17 @@ priv fn write_head(
     headers: bxum.HeaderMap,
     framing: ResponseFraming,
     close: bool,
-    date: [u8],
+    date_line: [u8],
 ) {
-    out.push_str(if version is .Http10 { "HTTP/1.0 " } else { "HTTP/1.1 " })
-    out.push_u64(status.as_u16().to_u64())
-    out.push_byte(' ')
-    out.push_str(status.reason())
-    out.push_str("\r\n")
+    if status is .Ok && version is .Http11 {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+    } else {
+        out.push_str(if version is .Http10 { "HTTP/1.0 " } else { "HTTP/1.1 " })
+        out.push_u64(status.as_u16().to_u64())
+        out.push_byte(' ')
+        out.push_str(status.reason())
+        out.push_str("\r\n")
+    }
     let has_date = false
     for f in headers.fields() {
         if f.name == "content-length" || f.name == "transfer-encoding" { continue }
@@ -311,11 +327,7 @@ priv fn write_head(
         out.push_str(f.value)
         out.push_str("\r\n")
     }
-    if !has_date && !date.is_empty() {
-        out.push_str("date: ")
-        out.push_bytes(date)
-        out.push_str("\r\n")
-    }
+    if !has_date { out.push_bytes(date_line) }
     match framing {
         .NoBody { length: .Some(n) } | .Length { len: n } => {
             out.push_str("content-length: ")

@@ -45,7 +45,7 @@ pub struct Request {
     pub extensions: Extensions = Extensions {},
     pub peer: Option<std.sys.SocketAddr> = .None,
     pub body: RequestBody = RequestBody.Ready { bytes: [] },
-    priv original: Option<Uri> = .None,
+    priv original: Option<Box<Uri>> = .None,
     priv params: Vec<PathParam> = [],
     priv matched_path: Option<str> = .None,
     priv nested_path: Option<str> = .None,
@@ -73,10 +73,10 @@ pub fn Request.from_parts(method: Method, move uri: Uri, version: Version, move 
 priv fn empty_request() -> Request { Request { uri: Uri { path: "" } } }
 
 /// Remembers the target before something that may change `req.uri`.
-priv fn keep_uri(mut req: Request) { if req.original is .None { req.original = .Some(req.uri.clone()) } }
+priv fn keep_uri(mut req: Request) { if req.original is .None { req.original = .Some(Box.new(req.uri.clone())) } }
 
 /// The target as the client sent it, before [[Router.nest]] took prefixes off.
-pub fn Request.original_uri(req: Request) -> Uri { match req.original { .Some(u) => u.clone(), .None => req.uri.clone() } }
+pub fn Request.original_uri(req: Request) -> Uri { match req.original { .Some(u) => u.get(), .None => req.uri.clone() } }
 
 /// The pattern of the matched route, such as `/users/{id}`. A fallback has none.
 pub fn Request.matched_path(req: Request) -> Option<view str> { match req.matched_path { .Some(p) => .Some(p), .None => .None } }

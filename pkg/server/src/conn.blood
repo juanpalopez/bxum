@@ -413,7 +413,7 @@ priv fn Conn.queue(mut c: Conn, move res: bxum.Response, version: bxum.Version, 
         ResponseFraming.Length { len: length ?? 0 }
     }
     c.out.clear()
-    write_head(mut c.out, version, status, headers, framing, !(end is .KeepAlive), w.clock.date)
+    write_head(mut c.out, version, status, headers, framing, !(end is .KeepAlive), w.clock.date_line)
     if c.body.len() <= COPIED_BODY && !c.body.is_empty() {
         c.out.push_bytes(c.body)
         c.body = []
@@ -548,7 +548,7 @@ priv fn Conn.run_stream(
     let framing: ResponseFraming = if res.status is .SwitchingProtocols || is_tunnel { .Raw } else if version is .Http11 { .Chunked } else { .UntilClose }
     c.out.clear()
     let head_framing = if route.kind is .Responds { ResponseFraming.NoBody { length: .None } } else { framing }
-    write_head(mut c.out, version, res.status, res.headers, head_framing, !(end is .KeepAlive) || framing is .UntilClose, w.clock.date)
+    write_head(mut c.out, version, res.status, res.headers, head_framing, !(end is .KeepAlive) || framing is .UntilClose, w.clock.date_line)
     let sends_head = route.kind is .Responds
     if !c.wire.set_blocking(true) || (!sends_head && !c.wire.send_raw(c.out.view_of())) { return .Close }
     let wire = std.mem.replace(mut c.wire, bxum.Wire.new())
@@ -584,7 +584,7 @@ priv fn Conn.open_talk(
     app: (mut bxum.Router) -> () from {},
 ) -> Step needs { std.sys.Net, std.sys.Clock } {
     c.out.clear()
-    write_head(mut c.out, version, res.status, res.headers, .Raw, false, w.clock.date)
+    write_head(mut c.out, version, res.status, res.headers, .Raw, false, w.clock.date_line)
     let bell = bxum.Bell.new(hub.shards[c.shard].rings.sink(), hub.shards[c.shard].waker.share(), token_of(c.slot, c.generation).raw)
     let turn = bxum.Turn.new(.Some(bell))
     timed(c.shard, route.index, hub, mut w, { => route.take_turn(mut req, mut turn, mut c.wire, app) })

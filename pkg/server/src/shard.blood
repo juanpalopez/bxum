@@ -75,7 +75,8 @@ priv struct Reactor {
     sweep_at: u64 = 0,
     sweep_every: u64,
     is_draining: bool = false,
-    clock: Clock = Clock {},
+    /// The time when it last waited.
+    now: u64 = 0,
 }
 
 priv fn token_of(slot: u64, generation: u32) -> std.sys.Token { std.sys.Token { raw: (generation.to_u64() << 32) | slot } }
@@ -141,8 +142,8 @@ priv fn lead(shard: Shard, hub: Hub, app: (mut bxum.Router) -> () from {}) needs
     let count = shard.turns.count.load(.Acquire)
     let next = shard.reactor.with { mut r => r.next_conn(.None, hub, shard) }
     while move next is .Some(n) {
-        let Next { conn, clock } = move n
-        w.clock = clock
+        let Next { conn, now } = move n
+        set_time(mut w.clock, now)
         count += 1
         // The order matters: the supervisor first says that it dozes, and then looks at the counts.
         shard.turns.count.store(count, .SeqCst)
@@ -160,7 +161,7 @@ priv fn lead(shard: Shard, hub: Hub, app: (mut bxum.Router) -> () from {}) needs
 priv linear struct Ran { conn: Held, pause: Pause }
 
 /// The connection whose turn it is.
-priv linear struct Next { conn: Held, clock: Clock }
+priv linear struct Next { conn: Held, now: u64 }
 
 /// Takes back the connection that ran last and gives the next one that has something to do, waiting
 /// until there is one. `.None` once the server is done.
@@ -174,7 +175,7 @@ priv fn Reactor.next_conn(mut r: Reactor, move done: Option<Ran>, hub: Hub, shar
         while r.next < r.ready.len() {
             let at = r.ready[r.next]
             r.next += 1
-            if r.take_ready(at) is .Some(conn) { return .Some(Next { conn, clock: r.clock }) }
+            if r.take_ready(at) is .Some(conn) { return .Some(Next { conn, now: r.now }) }
         }
         if hub.is_over.load(.Acquire) { return .None }
         r.ready.clear()
@@ -187,23 +188,23 @@ priv fn Reactor.next_conn(mut r: Reactor, move done: Option<Ran>, hub: Hub, shar
 
 /// Waits once and sorts out what came. Does not wait if there are connections that can run.
 priv fn Reactor.wait(mut r: Reactor, hub: Hub, shard: Shard) needs { Working } {
-    let timeout: Option<u64> = if !r.ready.is_empty() { .Some(0) } else if r.open > 0 { .Some(r.sweep_at.saturating_sub(r.clock.now)) } else { .None }
+    let timeout: Option<u64> = if !r.ready.is_empty() { .Some(0) } else if r.open > 0 { .Some(r.sweep_at.saturating_sub(r.now)) } else { .None }
     let events = std.mem.take(mut r.events)
     // A failed wait leaves `events` empty; the next one then tries again.
     let _ = try std.sys.Poll.wait(mut r.poller, mut events, timeout)
-    refresh(mut r.clock)
+    r.now = std.sys.Clock.now()
     for e in events {
         if e.token == std.sys.WAKE_TOKEN { r.take_mail(hub, shard) } else { r.on_event(e) }
     }
     r.events = events
     if !r.is_draining && hub.draining.load(.Acquire) { r.start_drain(hub, shard) }
-    if r.open > 0 && r.clock.now >= r.sweep_at { r.sweep(r.clock.now, hub, shard) }
+    if r.open > 0 && r.now >= r.sweep_at { r.sweep(r.now, hub, shard) }
 }
 
 priv fn Reactor.take_mail(mut r: Reactor, hub: Hub, shard: Shard) needs { Working } {
     while shard.mail.try_recv() is .Ok(d) {
         match move d {
-            .New { fd } => r.add_conn(move fd, r.clock.now, hub, shard),
+            .New { fd } => r.add_conn(move fd, r.now, hub, shard),
             .Back { conn, pause } => r.take_back(move conn, pause, hub, shard),
         }
     }

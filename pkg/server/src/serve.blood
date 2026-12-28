@@ -295,17 +295,19 @@ priv struct Worker {
 priv struct Clock {
     /// [[std.sys.Clock.now]].
     now: u64 = 0,
-    /// The `date` header, and until when it is right.
-    date: [u8; 29] = [' '; 29],
+    /// The `date` field with its line end, and until when it is right.
+    date_line: [u8; 37] = [0u8; 37],
     date_until: u64 = 0,
 }
 
-priv fn refresh(mut c: Clock) needs { std.sys.Clock } {
-    c.now = std.sys.Clock.now()
-    if c.now < c.date_until { return }
+priv fn refresh(mut c: Clock) needs { std.sys.Clock } { set_time(mut c, std.sys.Clock.now()) }
+
+priv fn set_time(mut c: Clock, now: u64) needs { std.sys.Clock } {
+    c.now = now
+    if now < c.date_until { return }
     let wall = std.sys.Clock.wall()
-    let text = bxum.format_http_date(wall)
-    for i in 0..std.num.min(text.len(), 29) { c.date[i] = text.byte(i) }
+    let line = "date: ${bxum.format_http_date(wall)}\r\n"
+    for i in 0..std.num.min(line.len(), 37) { c.date_line[i] = line.byte(i) }
     c.date_until = c.now + ((std.i64.div_floor(wall.ns, 1_000_000_000) + 1) * 1_000_000_000 - wall.ns).to_u64()
 }
 

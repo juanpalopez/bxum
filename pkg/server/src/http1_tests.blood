@@ -123,7 +123,7 @@ test "http1: limits" {
 
 priv fn h1_head(h: bxum.HeaderMap, framing: ResponseFraming, version: bxum.Version, close: bool) -> str {
     let out = std.bytes.Bytes.new()
-    write_head(mut out, version, .Ok, h, framing, close, "now")
+    write_head(mut out, version, .Ok, h, framing, close, "date: now\r\n")
     std.text.from_utf8_lossy(out.view_of())
 }
 
