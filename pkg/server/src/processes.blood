@@ -25,6 +25,8 @@ pub fn serve_processes(count: u64, addr: std.sys.SocketAddr, config: ServeConfig
         let own = config
         // The parent says when to stop, by closing the pipe on standard input.
         own.stops_on_signals = false
+        // The processes share the CPUs.
+        if own.workers == 0 { own.workers = std.num.max(std.tasks.Tasks.width() / std.num.max(count, 1), 1) }
         let l = listen_with(addr, .{ backlog: 1024, reuse_port: true })?
         let stop = Stop.new()
         let done = try run_server(move l, own, stop, true, app)
@@ -74,7 +76,7 @@ priv fn look_after(count: u64, signals: std.sys.SignalWatcher, config: ServeConf
             }
         }
     }
-    let end = deadline_in(config.drain_timeout).saturating_add(2_000_000_000)
+    let end = std.sys.Clock.now().saturating_add(std.num.max(config.drain_timeout.ns, 0).to_u64()).saturating_add(2_000_000_000)
     for i in 0..workers.len_linear() { workers[i].close_stdin() }
     Vec.drain_with(move workers) { move w =>
         let left = end.saturating_sub(std.sys.Clock.now())

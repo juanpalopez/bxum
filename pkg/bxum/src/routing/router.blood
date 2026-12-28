@@ -52,6 +52,7 @@ priv struct RouteEndpoint {
     body_limit: u64,
     miss_depth: u64,
     kind: RouteKind = RouteKind.Plain,
+    index: u32,
 }
 
 /// The fallbacks of one [[Router.nest]] prefix, or of the app (`prefix` empty).
@@ -80,6 +81,8 @@ pub struct RouteTable {
     /// The layers that hold every route of the app: a request no route takes goes through them.
     priv outer: Vec<u32> = [],
     priv shapes: Vec<ScopeShape> = [],
+    /// How many endpoints there are, fallbacks included.
+    priv count: u32 = 0,
     priv error: Option<RouteError> = .None,
 }
 
@@ -95,6 +98,9 @@ pub struct RouteMatch {
     /// How many body bytes the route takes.
     pub body_limit: u64 = DEFAULT_BODY_LIMIT,
     pub kind: RouteKind = RouteKind.Plain,
+    /// The number of the endpoint, below [[RouteTable.route_count]]: what a server keeps about each
+    /// goes by it. 0 is no endpoint: a miss that no fallback takes.
+    pub index: u32 = 0,
 }
 
 /// The body limit where no [[Router.body_limit]] is set: 2 MiB.
@@ -190,10 +196,13 @@ priv fn RouteTable.inherit_fallbacks(mut t: RouteTable) {
     }
 }
 
+/// One more than the greatest [[RouteMatch.index]].
+pub fn RouteTable.route_count(t: RouteTable) -> u64 { t.count.to_u64() + 1 }
+
 /// Finds what answers `method` on `path`, which is still percent-encoded.
 pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
     if method is .Connect && !path.starts_with("/") {
-        if t.tunnel is .Some(e) { return RouteMatch { place: e.place.clone(), body_limit: e.body_limit } }
+        if t.tunnel is .Some(e) { return RouteMatch { place: e.place.clone(), body_limit: e.body_limit, index: e.index } }
     }
     let found = t.tree.lookup(path)
     let .Some(m) = move found else { return t.miss_at(path, .NotFound, t.outer.clone(), .None) }
@@ -211,6 +220,7 @@ pub fn RouteTable.find(t: RouteTable, method: Method, path: str) -> RouteMatch {
             pattern: .Some(t.tree.pattern(m.entry).to_owned()),
             body_limit: e.body_limit,
             kind: e.kind,
+            index: e.index,
         }
     }
     t.miss_at(path, .MethodNotAllowed, shared_scopes(endpoints), .Some(allow_of(endpoints)))
@@ -265,11 +275,11 @@ priv fn RouteTable.miss_at(t: RouteTable, path: str, miss: Miss, move scopes: Ve
             let params = m.params
             // The tail that `{*fallback}` took is not a parameter of the app's.
             if t.prefixes.pattern(m.entry).ends_with(FALLBACK_TAIL) { params.truncate(params.len() - 1) }
-            return RouteMatch { place: e.place.clone(), is_fallback: true, allow, params, body_limit: e.body_limit }
+            return RouteMatch { place: e.place.clone(), is_fallback: true, allow, params, body_limit: e.body_limit, index: e.index }
         }
     }
     let e = if wrong_method { t.root.wrong_method } else { t.root.not_found }
-    if e is .Some(e) { return RouteMatch { place: e.place.clone(), is_fallback: true, allow, body_limit: e.body_limit } }
+    if e is .Some(e) { return RouteMatch { place: e.place.clone(), is_fallback: true, allow, body_limit: e.body_limit, index: e.index } }
     RouteMatch { place: RoutePlace { scopes }, miss: .Some(miss), allow }
 }
 
@@ -382,13 +392,15 @@ priv fn reaches_route(mut r: Router, methods: MethodFilter, path: str) -> bool {
     false
 }
 
-priv fn Router.endpoint(r: Router, methods: MethodFilter, leaf: u32) -> RouteEndpoint {
+priv fn Router.endpoint(mut r: Router, methods: MethodFilter, leaf: u32) -> RouteEndpoint {
+    r.table.count += 1
     RouteEndpoint {
         methods,
         place: RoutePlace { scopes: r.scopes.clone(), leaf },
         body_limit: r.body_limit,
         miss_depth: r.miss_depth ?? r.scopes.len(),
         kind: r.names,
+        index: r.table.count,
     }
 }
 

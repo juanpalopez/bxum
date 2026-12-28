@@ -366,8 +366,8 @@ test "serve: idle connections and streams do not keep others waiting" {
                 held.push_linear(move fd)
                 sent?
             }
-            // Four streams fit; the next is turned away, and plain requests still pass.
-            for _ in 0..4 {
+            // Three streams fit; the next is turned away, and plain requests still pass.
+            for _ in 0..3 {
                 let fd = dial(port)?
                 let sent = try std.sys.Net.send(fd, "GET /hold HTTP/1.1\r\nHost: x\r\n\r\n")
                 let got = try read_to(fd, "held|")

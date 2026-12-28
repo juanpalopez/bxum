@@ -291,7 +291,7 @@ priv fn write_head(
     headers: bxum.HeaderMap,
     framing: ResponseFraming,
     close: bool,
-    date: str,
+    date: [u8],
 ) {
     out.push_str(if version is .Http10 { "HTTP/1.0 " } else { "HTTP/1.1 " })
     out.push_u64(status.as_u16().to_u64())
@@ -310,7 +310,7 @@ priv fn write_head(
     }
     if !has_date && !date.is_empty() {
         out.push_str("date: ")
-        out.push_str(date)
+        out.push_bytes(date)
         out.push_str("\r\n")
     }
     match framing {

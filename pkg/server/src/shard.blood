@@ -1,0 +1,363 @@
+/// A shard: some of the connections, and the poller that waits on them (see serve.blood).
+///
+/// One worker leads a shard at a time. It waits for events and runs the connections that have
+/// something to do, handlers included, one after the other. When a handler blocks, the
+/// [[Supervisor]] takes the shard away from that worker and has another one lead it.
+namespace bxum.server
+
+priv struct Shard {
+    /// Its place in [[Hub.shards]].
+    at: u64,
+    reactor: std.sync.Mutex<Reactor>,
+    turns: Turns,
+    /// How many connections it has.
+    open: std.sync.Atomic<u64>,
+    /// Connections that other tasks hand over.
+    mail: std.sync.Channel<Delivery>,
+    /// The tokens of connections that a [[bxum.TurnSender]] sent something on.
+    rings: std.sync.Channel<u64>,
+    waker: std.sys.Waker,
+}
+
+/// What the supervisor watches. Aligned to stay off the cache lines of other shards.
+@align(128)
+priv struct Turns {
+    /// Odd while the leader runs a connection. Only the leader counts it up, except where the
+    /// supervisor ends a turn that takes too long: the leader then finds out that it is none.
+    count: std.sync.Atomic<u64>,
+    /// Whose handler runs: its [[bxum.RouteMatch.index]] and 1, or 0.
+    route: std.sync.Atomic<u32>,
+}
+
+priv enum Delivery {
+    /// A new connection.
+    New { fd: std.os.Fd },
+    /// One that another worker ran.
+    Back { conn: Held, pause: Pause },
+}
+
+/// The place of one connection.
+///
+/// Its socket is registered once, edge-triggered, for as long as it is open. A worker reads or
+/// writes until the socket has no more before it gives a connection back, so whatever comes later
+/// is a new event. An event that comes while the connection is elsewhere is kept in `can_read` and
+/// `can_write`.
+priv struct Slot {
+    /// Tells this connection's events from those of an earlier one in the same place.
+    generation: u32 = 0,
+    is_used: bool = false,
+    /// Here while it waits; `.None` while a worker has it.
+    conn: Option<Held> = .None,
+    /// Whether it is in [[Reactor.ready]] or [[Reactor.later]].
+    is_queued: bool = false,
+    waits_to_write: bool = false,
+    can_read: bool = false,
+    can_write: bool = false,
+    /// The peer is done sending: no event tells of that a second time.
+    has_ended: bool = false,
+    /// A [[bxum.TurnSender]] of the connection sent something.
+    has_mail: bool = false,
+}
+
+priv struct Reactor {
+    poller: std.sys.Poller,
+    events: Vec<std.sys.PollEvent> = [],
+    slots: Vec<Slot> = [],
+    free: Vec<u64> = [],
+    /// How many slots are in use.
+    open: u64 = 0,
+    /// The slots whose connections run next, from `next` on.
+    ready: Vec<u64> = [],
+    next: u64 = 0,
+    /// Those that run after another look at the poller.
+    later: Vec<u64> = [],
+    /// When deadlines are looked at next, and how often.
+    sweep_at: u64 = 0,
+    sweep_every: u64,
+    is_draining: bool = false,
+    clock: Clock = Clock {},
+}
+
+priv fn token_of(slot: u64, generation: u32) -> std.sys.Token { std.sys.Token { raw: (generation.to_u64() << 32) | slot } }
+
+priv fn open_shard(at: u64, config: ServeConfig) -> Shard needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    let waker = poller.waker(std.sys.WAKE_TOKEN)?
+    let shortest = std.num.min(std.num.min(config.head_timeout.ns, config.body_timeout.ns), std.num.min(config.keep_alive.ns, config.write_timeout.ns))
+    Shard {
+        at,
+        reactor: std.sync.Mutex.new(Reactor { poller, sweep_every: std.num.clamp(shortest / 4, 5_000_000, 500_000_000).to_u64() }),
+        turns: Turns { count: std.sync.Atomic.new(0), route: std.sync.Atomic.new(0) },
+        open: std.sync.Atomic.new(0),
+        mail: std.sync.Channel.unbounded<Delivery>(),
+        rings: std.sync.Channel.unbounded<u64>(),
+        waker,
+    }
+}
+
+/// How many connections the shard has.
+priv fn open_in(s: Shard) -> u64 { s.open.load(.Acquire) }
+
+priv fn wake(s: Shard) { s.waker.wake() }
+
+priv fn set_running(s: Shard, route: u32) { s.turns.route.store(route, .Relaxed) }
+
+/// Closes everything the shard still has.
+priv fn close_shard(move s: Shard) needs { std.sys.Net, std.sys.Fs, std.sys.Poll } {
+    let Shard { reactor, mail, rings, waker, .. } = move s
+    std.sync.Channel.close(rings)
+    std.sync.Channel.release(move rings)
+    std.sync.Channel.close_drain(move mail) { move d => drop_delivery(move d) }
+    let Reactor { poller, slots, .. } = std.sync.Mutex.into_inner(move reactor)
+    Vec.drain_with(move slots) { move s =>
+        let Slot { conn, .. } = move s
+        if move conn is .Some(c) { close_held(move c) }
+    }
+    waker.release()
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+priv fn drop_delivery(move d: Delivery) needs { std.sys.Net, std.sys.Fs } {
+    match move d {
+        .New { fd } => std.sys.Net.close_quiet(move fd),
+        .Back { conn, .. } => close_held(move conn),
+    }
+}
+
+/// Hands a connection to the shard, from any task.
+priv fn deliver(s: Shard, move d: Delivery) needs { std.sys.Net, std.sys.Fs } {
+    if s.mail.try_send(move d) is .Err(e) {
+        let d = match move e { .Full { item } => item, .Closed { item } => item }
+        return drop_delivery(move d)
+    }
+    s.waker.wake()
+}
+
+/// Leads the shard until the server is done, or until a handler blocked for so long that another
+/// worker leads it.
+priv fn lead(shard: Shard, hub: Hub, app: (mut bxum.Router) -> () from {}) needs { Working } {
+    let w = Worker { is_leading: true }
+    let count = shard.turns.count.load(.Acquire)
+    let next = shard.reactor.with { mut r => r.next_conn(.None, hub, shard) }
+    while move next is .Some(n) {
+        let Next { conn, clock } = move n
+        w.clock = clock
+        count += 1
+        // The order matters: the supervisor first says that it dozes, and then looks at the counts.
+        shard.turns.count.store(count, .SeqCst)
+        if hub.is_dozing.load(.SeqCst) { rouse(hub) }
+        let pause = run_conn(mut conn, hub, mut w, app)
+        let (_, is_leader) = shard.turns.count.compare_exchange(count, count + 1, .AcqRel, .Relaxed)
+        if !is_leader { return deliver(shard, .Back { conn, pause }) }
+        count += 1
+        let ran = Ran { conn, pause }
+        next = shard.reactor.with { mut r => r.next_conn(.Some(move ran), hub, shard) }
+    }
+}
+
+/// A connection that had its turn.
+priv linear struct Ran { conn: Held, pause: Pause }
+
+/// The connection whose turn it is.
+priv linear struct Next { conn: Held, clock: Clock }
+
+/// Takes back the connection that ran last and gives the next one that has something to do, waiting
+/// until there is one. `.None` once the server is done.
+priv fn Reactor.next_conn(mut r: Reactor, move done: Option<Ran>, hub: Hub, shard: Shard) -> Option<Next>
+    needs { Working } {
+    if move done is .Some(d) {
+        let Ran { conn, pause } = move d
+        r.take_back(move conn, pause, hub, shard)
+    }
+    while true {
+        while r.next < r.ready.len() {
+            let at = r.ready[r.next]
+            r.next += 1
+            if r.take_ready(at) is .Some(conn) { return .Some(Next { conn, clock: r.clock }) }
+        }
+        if hub.is_over.load(.Acquire) { return .None }
+        r.ready.clear()
+        r.next = 0
+        std.mem.swap(mut r.ready, mut r.later)
+        r.wait(hub, shard)
+    }
+    .None
+}
+
+/// Waits once and sorts out what came. Does not wait if there are connections that can run.
+priv fn Reactor.wait(mut r: Reactor, hub: Hub, shard: Shard) needs { Working } {
+    let timeout: Option<u64> = if !r.ready.is_empty() { .Some(0) } else if r.open > 0 { .Some(r.sweep_at.saturating_sub(r.clock.now)) } else { .None }
+    let events = std.mem.take(mut r.events)
+    // A failed wait leaves `events` empty; the next one then tries again.
+    let _ = try std.sys.Poll.wait(mut r.poller, mut events, timeout)
+    refresh(mut r.clock)
+    for e in events {
+        if e.token == std.sys.WAKE_TOKEN { r.take_mail(hub, shard) } else { r.on_event(e) }
+    }
+    r.events = events
+    if !r.is_draining && hub.draining.load(.Acquire) { r.start_drain(hub, shard) }
+    if r.open > 0 && r.clock.now >= r.sweep_at { r.sweep(r.clock.now, hub, shard) }
+}
+
+priv fn Reactor.take_mail(mut r: Reactor, hub: Hub, shard: Shard) needs { Working } {
+    while shard.mail.try_recv() is .Ok(d) {
+        match move d {
+            .New { fd } => r.add_conn(move fd, r.clock.now, hub, shard),
+            .Back { conn, pause } => r.take_back(move conn, pause, hub, shard),
+        }
+    }
+    while shard.rings.try_recv() is .Ok(token) {
+        if r.slot_of(token) is .Some(at) {
+            r.slots[at].has_mail = true
+            r.queue_if_ready(at)
+        }
+    }
+}
+
+priv fn Reactor.on_event(mut r: Reactor, e: std.sys.PollEvent) {
+    let .Some(at) = r.slot_of(e.token.raw) else { return }
+    let failed = e.hangup || e.error
+    if failed { r.slots[at].has_ended = true }
+    if e.readable || failed { r.slots[at].can_read = true }
+    if e.writable || failed { r.slots[at].can_write = true }
+    r.queue_if_ready(at)
+}
+
+/// The slot of the connection with `token`, if that one is still open.
+priv fn Reactor.slot_of(r: Reactor, token: u64) -> Option<u64> {
+    let at = token & 0xffff_ffff
+    if at >= r.slots.len() || r.slots[at].generation.to_u64() != token >> 32 || !r.slots[at].is_used { return .None }
+    .Some(at)
+}
+
+/// Queues the connection in slot `at` if it is here and what it waits for came.
+priv fn Reactor.queue_if_ready(mut r: Reactor, at: u64) {
+    let s = r.slots[at]
+    let came = if s.waits_to_write { s.can_write } else { s.can_read || s.has_mail }
+    if !came || s.is_queued || s.conn is .None { return }
+    r.slots[at].is_queued = true
+    r.ready.push(at)
+}
+
+/// Has the connection in slot `at` run after the next look at the poller.
+priv fn Reactor.queue_later(mut r: Reactor, at: u64) {
+    if r.slots[at].is_queued { return }
+    r.slots[at].is_queued = true
+    r.later.push(at)
+}
+
+/// Takes a queued connection out of its slot, to run it.
+priv fn Reactor.take_ready(mut r: Reactor, at: u64) -> Option<Held> {
+    r.slots[at].is_queued = false
+    if r.slots[at].waits_to_write {
+        r.slots[at].can_write = false
+    } else {
+        r.slots[at].can_read = false
+        r.slots[at].has_mail = false
+    }
+    let conn = std.mem.replace(mut r.slots[at].conn, .None)
+    let .Some(c) = move conn else { return .None }
+    c.one[0].may_read = true
+    c.one[0].has_ended = r.slots[at].has_ended
+    .Some(c)
+}
+
+priv fn Reactor.take_back(mut r: Reactor, move c: Held, pause: Pause, hub: Hub, shard: Shard) needs { std.sys.Net, std.sys.Fs } {
+    let at = c.one[0].slot
+    let has_talk = !c.one[0].talk.is_empty_linear()
+    if pause is .Offload { return run_elsewhere(hub, move c) }
+    // It may have gone idle just before the drain began.
+    if pause is .Close || (r.is_draining && !(pause is .Again) && is_idle(c.one[0])) {
+        close_held(move c)
+        return r.free_slot(at, hub, shard)
+    }
+    r.slots[at].waits_to_write = pause is .Write
+    r.keep(at, move c)
+    // Once the server stops, a handler is told so as soon as what it sends now is out.
+    if pause is .Again || (r.is_draining && has_talk && pause is .Read) { return r.queue_later(at) }
+    r.queue_if_ready(at)
+}
+
+/// Puts a connection back in its slot, which is empty.
+priv fn Reactor.keep(mut r: Reactor, at: u64, move c: Held) needs { std.sys.Net, std.sys.Fs } {
+    if std.mem.replace(mut r.slots[at].conn, .Some(c)) is .Some(old) { close_held(move old) }
+}
+
+/// Whether the connection is between requests.
+priv fn is_idle(c: Conn) -> bool { c.stage is .Head { .. } && c.wire.inbox().is_empty() }
+
+priv fn Reactor.free_slot(mut r: Reactor, at: u64, hub: Hub, shard: Shard) {
+    r.slots[at].is_used = false
+    r.free.push(at)
+    r.open -= 1
+    let _ = shard.open.fetch_sub(1, .AcqRel)
+    if hub.is_full.load(.Acquire) { hub.waker.wake() }
+}
+
+priv fn Reactor.add_conn(mut r: Reactor, move fd: std.os.Fd, now: u64, hub: Hub, shard: Shard) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, Peers } {
+    let at = if (try r.free.pop()) is .Ok(i) { i } else {
+        r.slots.push_linear(Slot {})
+        r.slots.len() - 1
+    }
+    // Generation 0 is left out, and so is the last one: the waker's token has it.
+    let next = r.slots[at].generation
+    let generation = if next >= std.u32.MAX - 1 { 1u32 } else { next + 1 }
+    if r.open == 0 { r.sweep_at = now + r.sweep_every }
+    r.open += 1
+    let interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    if r.is_draining || (try std.sys.Poll.register_fd(mut r.poller, fd.borrow(), token_of(at, generation), interest)) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return r.free_slot(at, hub, shard)
+    }
+    let peer = Peers.of(fd)
+    // A new connection gets as long as an idle one to send its first byte.
+    let conn = Conn {
+        wire: bxum.Wire.of_socket(move fd, std.bytes.Bytes.new()),
+        shard: shard.at,
+        slot: at,
+        generation,
+        peer,
+        deadline: now + NEW_CONN_NS,
+    }
+    let old = std.mem.replace(mut r.slots[at], Slot { generation, is_used: true, conn: .Some(hold(move conn)) })
+    let Slot { conn: gone, .. } = move old
+    if move gone is .Some(c) { close_held(move c) }
+}
+
+/// How long a new connection may stay silent.
+priv const NEW_CONN_NS: u64 = 30_000_000_000
+
+/// Closes the waiting connections whose time is up. One with a [[Talk]] runs once more, as its
+/// handler has a say in it.
+priv fn Reactor.sweep(mut r: Reactor, now: u64, hub: Hub, shard: Shard) needs { std.sys.Net, std.sys.Fs } {
+    r.sweep_at = now + r.sweep_every
+    for at in 0..r.slots.len() {
+        if r.slots[at].is_queued { continue }
+        let is_late = if r.slots[at].conn is .Some(c) { c.one[0].deadline <= now } else { false }
+        if is_late && std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) {
+            if !c.one[0].talk.is_empty_linear() {
+                c.one[0].cause = .Some(if r.slots[at].waits_to_write { .Lost } else { .Quiet })
+                r.keep(at, move c)
+                r.queue_later(at)
+                continue
+            }
+            time_out(move c)
+            r.free_slot(at, hub, shard)
+        }
+    }
+}
+
+/// Closes the idle connections; the others finish their request.
+priv fn Reactor.start_drain(mut r: Reactor, hub: Hub, shard: Shard) needs { std.sys.Net, std.sys.Fs } {
+    r.is_draining = true
+    for at in 0..r.slots.len() {
+        if r.slots[at].is_queued { continue }
+        let (idle, talks) = if r.slots[at].conn is .Some(c) { (is_idle(c.one[0]), c.one[0].stage is .Turn { .. }) } else { (false, false) }
+        if talks { r.queue_later(at) }
+        if idle && std.mem.replace(mut r.slots[at].conn, .None) is .Some(c) {
+            close_held(move c)
+            r.free_slot(at, hub, shard)
+        }
+    }
+}

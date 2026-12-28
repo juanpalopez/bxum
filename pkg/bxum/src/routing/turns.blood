@@ -206,4 +206,4 @@ pub fn RouteMatch.take_turn(m: RouteMatch, mut req: Request, mut turn: Turn, mut
 }
 
 /// The target alone, which is all that [[RouteMatch.take_turn]] needs after the first turn.
-pub fn RouteMatch.target(m: RouteMatch) -> RouteMatch { RouteMatch { place: m.place.clone(), kind: m.kind } }
+pub fn RouteMatch.target(m: RouteMatch) -> RouteMatch { RouteMatch { place: m.place.clone(), kind: m.kind, index: m.index } }

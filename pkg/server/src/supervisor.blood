@@ -1,0 +1,248 @@
+/// The task that called [[serve]]. It accepts connections and deals them out, takes shards away from
+/// workers whose handler blocks, and starts more workers when requests wait for one.
+namespace bxum.server
+
+priv struct Supervisor {
+    poller: std.sys.Poller,
+    /// `.None` once the server stops.
+    listener: Option<std.os.Fd>,
+    signals: Option<std.sys.SignalWatcher>,
+    events: Vec<std.sys.PollEvent> = [],
+    max_open: u64,
+    is_accepting: bool = true,
+    /// When accepting goes on after the process ran out of descriptors.
+    accept_at: u64 = 0,
+    drain_until: Option<u64> = .None,
+    /// How many workers there should be, and at most.
+    workers: u64,
+    max_workers: u64,
+    /// By shard: [[Turns.count]] at the last look.
+    seen: Vec<u64>,
+    look_at: u64 = 0,
+    /// How many looks in a row found nothing going on.
+    quiet_looks: u64 = 0,
+    /// Whether it does not look, as nothing goes on. [[rouse]] ends that.
+    is_dozing: bool = false,
+    /// Since when requests wait for a worker, and [[Hub.returns]] then.
+    queued_since: Option<u64> = .None,
+    returns_then: u64 = 0,
+}
+
+priv const LISTENER_TOKEN: std.sys.Token = std.sys.Token { raw: 1 }
+priv const SIGNALS_TOKEN: std.sys.Token = std.sys.Token { raw: 2 }
+priv const STDIN_TOKEN: std.sys.Token = std.sys.Token { raw: 3 }
+
+/// How often the supervisor looks at the shards while there is something going on. A handler that
+/// lasts longer than one to two of these loses its shard.
+priv const WATCH_NS: u64 = 1_000_000
+
+/// After how many looks at a server without work the supervisor waits to be woken.
+priv const QUIET_LOOKS: u64 = 10
+
+/// Requests that waited this long behind workers that are slower than one request each in the
+/// same time get more workers.
+priv const PRESSURE_NS: u64 = 3_000_000
+
+/// How many shards and workers a server with `config` has: the workers that lead a shard, and the
+/// most workers there may be.
+priv fn worker_limits(config: ServeConfig) -> (u64, u64) needs { std.tasks.Tasks } {
+    let allowed = std.num.clamp(std.tasks.Tasks.carrier_limit().saturating_sub(4), 3, 250)
+    let most = std.num.max(if config.max_workers == 0 { allowed } else { std.num.min(config.max_workers, allowed) }, 3)
+    let wanted = if config.workers == 0 { std.tasks.Tasks.width() } else { config.workers }
+    (std.num.clamp(wanted, 1, most - 2), most)
+}
+
+priv fn open_supervisor(move listener: std.os.Fd, config: ServeConfig, shards: u64, max_workers: u64, stops_on_stdin_end: bool) -> Supervisor
+    needs { std.sys.Net, std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    errdefer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poller = std.sys.Poll.open()?
+    errdefer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(mut poller, listener.borrow(), LISTENER_TOKEN, std.sys.Interest.of(.Readable))?
+    if stops_on_stdin_end { std.sys.Poll.register(mut poller, 0, STDIN_TOKEN, std.sys.Interest.of(.Readable).with(.Edge))? }
+    // Opened before the workers start: they inherit the blocked signals.
+    let signals: Option<std.sys.SignalWatcher> = if config.stops_on_signals { .Some(open_signals(mut poller)?) } else { .None }
+    Supervisor {
+        poller,
+        listener: .Some(listener),
+        signals,
+        max_open: std.num.clamp(config.max_connections, 1, std.u32.MAX.to_u64()),
+        // One more than lead a shard, to take over from the first that blocks.
+        workers: shards + 1,
+        max_workers,
+        seen: Vec.filled(shards, 0),
+    }
+}
+
+priv fn open_signals(mut poller: std.sys.Poller) -> std.sys.SignalWatcher needs { std.sys.Poll, std.sys.Signals } fails { std.sys.IoError } {
+    let w = std.sys.Signals.open([.Int, .Term])?
+    errdefer { let _ = try std.sys.Signals.close(move w) }
+    if std.sys.Signals.poll_fd(w) is .Some(fd) {
+        std.sys.Poll.register_fd(mut poller, fd, SIGNALS_TOKEN, std.sys.Interest.of(.Readable))?
+    }
+    w
+}
+
+priv fn close_supervisor(move s: Supervisor) needs { std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let Supervisor { poller, listener, signals, .. } = move s
+    if move listener is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    if move signals is .Some(w) { let _ = try std.sys.Signals.close(move w) }
+    let _ = try std.sys.Poll.close(mut poller)
+}
+
+/// Waits once and does what there is to do. Answers false when the server is done.
+priv fn supervise(mut s: Supervisor, hub: Hub, stop: Stop) -> bool needs { Serving } {
+    if s.drain_until is .None && (stop.is_set() || std.tasks.scope_cancelled()) { s.start_drain(hub) }
+    let now = std.sys.Clock.now()
+    if s.drain_until is .Some(end) && (count_open(hub) == 0 || now >= end) { return false }
+    let events = std.mem.take(mut s.events)
+    let _ = try std.sys.Poll.wait(mut s.poller, mut events, s.time_to_wait(now))
+    for e in events { s.on_event(e, hub) }
+    if s.is_dozing && !events.is_empty() {
+        s.is_dozing = false
+        s.quiet_looks = 0
+        hub.is_dozing.store(false, .SeqCst)
+    }
+    s.events = events
+    let now = std.sys.Clock.now()
+    if !s.is_dozing && now >= s.look_at {
+        s.look(hub)
+        s.watch_queue(hub, now)
+        s.look_at = now + WATCH_NS
+        if s.quiet_looks >= QUIET_LOOKS && s.drain_until is .None { s.doze(hub) }
+    }
+    s.resume_accepting(hub, now)
+    true
+}
+
+/// How long nothing has to be done without an event.
+priv fn Supervisor.time_to_wait(s: Supervisor, now: u64) -> Option<u64> {
+    if !s.is_dozing { return .Some(s.look_at.saturating_sub(now)) }
+    if !s.is_accepting && s.accept_at > now { return .Some(s.accept_at - now) }
+    .None
+}
+
+priv fn Supervisor.on_event(mut s: Supervisor, e: std.sys.PollEvent, hub: Hub) needs { Serving } {
+    if e.token == LISTENER_TOKEN { return s.accept(hub) }
+    let stops = if e.token == STDIN_TOKEN {
+        e.hangup
+    } else if e.token == SIGNALS_TOKEN && s.signals is .Some(w) {
+        (try std.sys.Signals.try_recv(w)) is .Ok(.Some(_))
+    } else { false }
+    if stops && s.drain_until is .None { s.start_drain(hub) }
+}
+
+/// Takes the shards away from the workers that have been in one turn since the last look.
+priv fn Supervisor.look(mut s: Supervisor, hub: Hub) needs { std.sys.Net, std.sys.Fs } {
+    let is_quiet = hub.jobs.len() == 0
+    for i in 0..hub.shards.len_linear() {
+        let count = turns_of(hub.shards[i])
+        if count != s.seen[i] {
+            s.seen[i] = count
+            is_quiet = false
+        } else if count % 2 == 1 {
+            is_quiet = false
+            if take_away(hub.shards[i], count, hub) { give_lead(hub, i) }
+        }
+    }
+    // A shard without a leader waits for nobody.
+    if hub.leads.len() > 0 && hub.idle.load(.Acquire) == 0 && s.workers < s.max_workers { s.workers += 1 }
+    s.quiet_looks = if is_quiet { s.quiet_looks + 1 } else { 0 }
+}
+
+priv fn turns_of(s: Shard) -> u64 { s.turns.count.load(.SeqCst) }
+
+/// Ends the turn that is `count`, unless the leader did. Remembers whose handler it was.
+priv fn take_away(s: Shard, count: u64, hub: Hub) -> bool {
+    let route = s.turns.route.load(.Relaxed)
+    let (_, is_taken) = s.turns.count.compare_exchange(count, count + 1, .AcqRel, .Relaxed)
+    if is_taken && route > 0 { found_slow(hub, route - 1) }
+    is_taken
+}
+
+/// Stops looking until a worker calls [[rouse]] because it has something to do.
+priv fn Supervisor.doze(mut s: Supervisor, hub: Hub) {
+    hub.is_dozing.store(true, .SeqCst)
+    for i in 0..hub.shards.len_linear() {
+        if turns_of(hub.shards[i]) != s.seen[i] {
+            hub.is_dozing.store(false, .SeqCst)
+            s.quiet_looks = 0
+            return
+        }
+    }
+    s.is_dozing = true
+}
+
+/// Asks for more workers when requests queue up because handlers block. Handlers that are merely
+/// busy return often, and more workers would not help them.
+priv fn Supervisor.watch_queue(mut s: Supervisor, hub: Hub, now: u64) {
+    let queued = hub.jobs.len()
+    if queued == 0 {
+        s.queued_since = .None
+        return
+    }
+    let returns = hub.returns.load(.Relaxed)
+    if s.queued_since is .Some(since) {
+        if now - since < PRESSURE_NS { return }
+        if returns - s.returns_then < s.workers { s.workers = std.num.min(s.max_workers, s.workers + std.num.min(queued, s.workers)) }
+    }
+    s.queued_since = .Some(now)
+    s.returns_then = returns
+}
+
+/// Takes the connections that wait in the kernel's queue and gives each to the shard with the
+/// fewest.
+priv fn Supervisor.accept(mut s: Supervisor, hub: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..128 {
+        if count_open(hub) >= s.max_open {
+            hub.is_full.store(true, .SeqCst)
+            // One may have closed just before.
+            if count_open(hub) >= s.max_open { return s.pause_accepting(0) }
+            hub.is_full.store(false, .Release)
+        }
+        let got: Result<std.os.Fd, std.sys.IoError> = if s.listener is .Some(l) { try std.sys.Net.accept_nonblocking(l) } else { return }
+        match move got {
+            .Ok(fd) => {
+                deal(hub.shards[emptiest(hub)], move fd)
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                // The peer gave up while it was queued.
+                if e.kind is .Other { code } && code == std.os.ECONNABORTED { continue }
+                // Out of descriptors or memory: others have to close first.
+                return s.pause_accepting(100_000_000)
+            },
+        }
+    }
+}
+
+priv fn deal(s: Shard, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Fs } {
+    let _ = s.open.fetch_add(1, .AcqRel)
+    deliver(s, .New { fd })
+}
+
+priv fn Supervisor.pause_accepting(mut s: Supervisor, for_ns: u64) needs { std.sys.Poll, std.sys.Clock } {
+    if s.listener is .Some(l) { let _ = try std.sys.Poll.deregister_fd(mut s.poller, l.borrow()) }
+    s.is_accepting = false
+    s.accept_at = std.sys.Clock.now() + for_ns
+}
+
+priv fn Supervisor.resume_accepting(mut s: Supervisor, hub: Hub, now: u64) needs { std.sys.Poll } {
+    if s.is_accepting || now < s.accept_at || count_open(hub) >= s.max_open { return }
+    hub.is_full.store(false, .Release)
+    if s.listener is .Some(l) {
+        s.is_accepting = (try std.sys.Poll.register_fd(mut s.poller, l.borrow(), LISTENER_TOKEN, std.sys.Interest.of(.Readable))).is_ok()
+        if !s.is_accepting { s.accept_at = now + 100_000_000 }
+    }
+}
+
+/// Stops accepting and has the shards close their idle connections.
+priv fn Supervisor.start_drain(mut s: Supervisor, hub: Hub) needs { std.sys.Net, std.sys.Clock } {
+    s.drain_until = .Some(std.sys.Clock.now().saturating_add(std.num.max(hub.config.drain_timeout.ns, 0).to_u64()))
+    s.is_dozing = false
+    hub.is_dozing.store(false, .SeqCst)
+    hub.draining.store(true, .Release)
+    s.is_accepting = true
+    if std.mem.replace(mut s.listener, .None) is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    wake_shards(hub)
+}
