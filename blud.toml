@@ -1,4 +1,11 @@
 # https://blud.bloodpkgs.org/guide/configuration.html
 url = "https://bxum.bloodpkgs.org"
 description = "A web framework for Blood, and a rewrite of axum in it."
+organization = { text = "Ryuz Corp", href = "https://ryuzcorp.com/" }
 links = [{ text = "Ryuz Corp", href = "https://ryuzcorp.com/" }]
+
+[agents]
+notes = """
+Use bxum to write HTTP servers in Blood: routes, extractors, middleware, WebSockets and server-sent events, with the names of Rust's axum.
+The README has the `Dep` lines to add it. `examples/` has a program for each of axum's own examples; begin with the nearest one.
+"""
