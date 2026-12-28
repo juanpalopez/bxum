@@ -65,7 +65,11 @@ priv struct Conn {
     cause: Option<bxum.TurnCause> = .None,
     /// When the server gives up on the peer, on [[std.sys.Clock.now]].
     deadline: u64,
+    /// What goes out next. It is empty once all was sent; in stage `Head` it has the answers to the
+    /// requests before (see [[Conn.answers_next_first]]).
     out: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The next answer may take long, or uses the socket by itself: `out` goes first.
+    must_send: bool = false,
     body: Vec<u8> = [],
     /// How many bytes of `out` and `body` went out.
     sent: u64 = 0,
@@ -117,6 +121,9 @@ priv const STEPS_PER_TURN: u64 = 64
 
 /// The biggest buffers that a connection keeps between turns, as it may be idle for long.
 priv const IDLE_BUFFER: u64 = 8_192
+
+/// How many bytes of answers wait for the next one at most.
+priv const BATCHED_OUT: u64 = 16_384
 
 /// The biggest body that goes into one buffer with its head: copying it costs less than sending from
 /// two places.
@@ -220,8 +227,13 @@ priv fn Conn.step_head(mut c: Conn, from: u64, hub: Hub, mut w: Worker, app: (mu
         .Ok(h) => h,
         .Err(e) => return c.refuse(e, mut w),
     }
-    c.wire.consume(end)
     let route = hub.table.find(head.method, head.uri.path)
+    if !c.out.is_empty() && !(head.framing is .Empty && route.kind is .Plain && !is_slow(hub, route.index)) {
+        c.must_send = true
+        c.stage = .Send { end: .KeepAlive }
+        return .Go
+    }
+    c.wire.consume(end)
     if route.kind is .Receives {
         if !take_place(hub) {
             c.queue(bxum.Response.new(.ServiceUnavailable).with_header("retry-after", "1"), head.version, false, .Linger, mut w)
@@ -412,13 +424,11 @@ priv fn Conn.queue(mut c: Conn, move res: bxum.Response, version: bxum.Version, 
     } else {
         ResponseFraming.Length { len: length ?? 0 }
     }
-    c.out.clear()
     write_head(mut c.out, version, status, headers, framing, !(end is .KeepAlive), w.clock.date_line)
     if c.body.len() <= COPIED_BODY && !c.body.is_empty() {
         c.out.push_bytes(c.body)
         c.body = []
     }
-    c.sent = 0
     c.stage = .Send { end }
 }
 
@@ -428,7 +438,19 @@ priv fn declared_length(headers: bxum.HeaderMap) -> Option<u64> {
     .None
 }
 
+/// Whether the next request is there already and its answer can go out with this one: a peer that
+/// sends many requests at once gets their answers in few writes.
+priv fn Conn.answers_next_first(c: Conn, end: ConnEnd, hub: Hub) -> bool {
+    if c.wire.inbox().is_empty() || !(end is .KeepAlive) || c.must_send { return false }
+    if c.out.len() >= BATCHED_OUT || !c.body.is_empty() || c.file is .Some { return false }
+    (try find_head_end(c.wire.inbox(), 0, hub.limits)) is .Ok(.Found { .. })
+}
+
 priv fn Conn.step_send(mut c: Conn, end: ConnEnd, hub: Hub, w: Worker) -> Step needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if c.answers_next_first(end, hub) {
+        c.stage = .Head { from: 0 }
+        return .Go
+    }
     let head = c.out.len()
     let total = head + c.body.len()
     while c.sent < total {
@@ -461,12 +483,14 @@ priv fn Conn.step_send(mut c: Conn, end: ConnEnd, hub: Hub, w: Worker) -> Step n
         close_file(std.mem.replace(mut c.file, .None))
     }
     if !c.body.is_empty() { c.body = [] }
+    c.out.clear()
+    if c.out.cap() > IDLE_BUFFER { c.out = std.bytes.Bytes.new() }
+    c.sent = 0
+    c.must_send = false
     match end {
         .Close => .Close,
         .Linger => c.start_linger(),
         .Turn { has_news } => {
-            c.out.clear()
-            if c.out.cap() > IDLE_BUFFER { c.out = std.bytes.Bytes.new() }
             if !c.talk.is_empty_linear() { c.deadline = c.talk.view_linear()[0].quiet_at }
             c.stage = .Turn { has_news }
             .Go
@@ -546,14 +570,13 @@ priv fn Conn.run_stream(
     defer { let _ = hub.streams.fetch_sub(1, .AcqRel) }
     let is_tunnel = req.method is .Connect && res.status.is_success()
     let framing: ResponseFraming = if res.status is .SwitchingProtocols || is_tunnel { .Raw } else if version is .Http11 { .Chunked } else { .UntilClose }
-    c.out.clear()
     let head_framing = if route.kind is .Responds { ResponseFraming.NoBody { length: .None } } else { framing }
     write_head(mut c.out, version, res.status, res.headers, head_framing, !(end is .KeepAlive) || framing is .UntilClose, w.clock.date_line)
     let sends_head = route.kind is .Responds
-    if !c.wire.set_blocking(true) || (!sends_head && !c.wire.send_raw(c.out.view_of())) { return .Close }
+    if !c.wire.set_blocking(true) || (!sends_head && !c.wire.send_raw(c.out.view_of()[c.sent..])) { return .Close }
     let wire = std.mem.replace(mut c.wire, bxum.Wire.new())
     if sends_head {
-        // All but the status line, which the handler decides on, like the framing.
+        // `out` has nothing else, as such a route is known before. All but the status line, which the handler decides on, like the framing.
         let head = c.out.view_of()
         let fields = head[std.bytes.find_byte(head, 0, head.len(), '\n') + 1..].to_vec()
         wire.expect_start(bxum.LateHead { version, fields, is_head: req.method is .Head })
@@ -563,6 +586,8 @@ priv fn Conn.run_stream(
     wire = route.stream(mut req, move wire, app)
     if wire.is_expecting_start() { let _ = wire.start(bxum.Response.new(.InternalServerError)) }
     wire.finish_chunks()
+    c.out.clear()
+    c.sent = 0
     let is_open = !wire.is_broken()
     std.mem.replace(mut c.wire, move wire).forget()
     if !is_open || !c.wire.set_blocking(false) { return .Close }
@@ -583,7 +608,6 @@ priv fn Conn.open_talk(
     mut w: Worker,
     app: (mut bxum.Router) -> () from {},
 ) -> Step needs { std.sys.Net, std.sys.Clock } {
-    c.out.clear()
     write_head(mut c.out, version, res.status, res.headers, .Raw, false, w.clock.date_line)
     let bell = bxum.Bell.new(hub.shards[c.shard].rings.sink(), hub.shards[c.shard].waker.share(), token_of(c.slot, c.generation).raw)
     let turn = bxum.Turn.new(.Some(bell))
