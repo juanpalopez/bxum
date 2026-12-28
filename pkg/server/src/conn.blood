@@ -12,11 +12,11 @@ priv enum Stage {
     /// Waiting for a request head; the scan for its end goes on at `from`.
     Head { from: u64 },
     /// Reading the body of a request whose head is known.
-    Body { head: ParsedHead, route: bxum.RouteMatch, chunks: bxum.ChunkDecoder, data: std.bytes.Bytes },
+    Body { arriving: Box<Arriving> },
     /// The request is whole, and its handler runs next.
-    Call { head: ParsedHead, route: bxum.RouteMatch, body: bxum.RequestBody, is_unread: bool },
+    Call { ready: Box<Ready> },
     /// The head of a stream was decided on, and its handler runs next.
-    Open { res: bxum.Response, route: bxum.RouteMatch, req: bxum.Request, version: bxum.Version, end: ConnEnd },
+    Open { stream: Box<Opening> },
     /// Sending `Conn.out`, then `Conn.body`, then `Conn.file`.
     Send { end: ConnEnd },
     /// Between two turns of a [[bxum.Router.turns]] route. `has_news` says that there is something
@@ -26,6 +26,11 @@ priv enum Stage {
     /// could take the last response with it.
     Linger { left: u64 },
 }
+
+/// The stages that few requests need are on the heap, to keep the others small.
+priv struct Arriving { head: ParsedHead, route: bxum.RouteMatch, chunks: bxum.ChunkDecoder, data: std.bytes.Bytes }
+priv struct Ready { head: ParsedHead, route: bxum.RouteMatch, body: bxum.RequestBody, is_unread: bool }
+priv struct Opening { res: bxum.Response, route: bxum.RouteMatch, req: bxum.Request, version: bxum.Version, end: ConnEnd }
 
 /// What follows a response.
 @derive(Copy, Eq, Show)
@@ -112,6 +117,10 @@ priv const STEPS_PER_TURN: u64 = 64
 
 /// The biggest buffers that a connection keeps between turns, as it may be idle for long.
 priv const IDLE_BUFFER: u64 = 8_192
+
+/// The biggest body that goes into one buffer with its head: copying it costs less than sending from
+/// two places.
+priv const COPIED_BODY: u64 = 4_096
 
 /// How much a closing connection reads and drops, and for how long.
 priv const LINGER_BYTES: u64 = 1_048_576
@@ -236,16 +245,17 @@ priv fn Conn.step_head(mut c: Conn, from: u64, hub: Hub, mut w: Worker, app: (mu
     }
     if head.expect_continue && c.wire.inbox().is_empty() && !c.wire.send_now(b"HTTP/1.1 100 Continue\r\n\r\n") { return .Close }
     c.deadline = deadline_from(w, hub.config.body_timeout)
-    c.stage = .Body { head, route, chunks: bxum.ChunkDecoder.new(), data: std.bytes.Bytes.new() }
+    c.stage = .Body { arriving: Box.new(Arriving { head, route, chunks: bxum.ChunkDecoder.new(), data: std.bytes.Bytes.new() }) }
     .Go
 }
 
 priv fn Conn.step_body(mut c: Conn, hub: Hub, mut w: Worker, app: (mut bxum.Router) -> () from {}) -> Step
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
-    let .Body { head, route, chunks, data } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let .Body { arriving } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let Arriving { head, route, chunks, data } = arriving.take()
     if head.framing is .Length { len } {
         if c.wire.inbox().len() < len {
-            c.stage = .Body { head, route, chunks, data }
+            c.stage = .Body { arriving: Box.new(Arriving { head, route, chunks, data }) }
             return .Read
         }
         let bytes = c.wire.take(len)
@@ -255,7 +265,7 @@ priv fn Conn.step_body(mut c: Conn, hub: Hub, mut w: Worker, app: (mut bxum.Rout
         .Ok(used) => {
             c.wire.consume(used)
             if !chunks.is_done() {
-                c.stage = .Body { head, route, chunks, data }
+                c.stage = .Body { arriving: Box.new(Arriving { head, route, chunks, data }) }
                 return .Read
             }
             c.call(move head, move route, .Ready { bytes: data.into_vec() }, false, hub, mut w, app)
@@ -295,7 +305,7 @@ priv fn Conn.call(
     app: (mut bxum.Router) -> () from {},
 ) -> Step needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     if w.is_leading && (route.kind is .Receives | .Responds || is_slow(hub, route.index)) {
-        c.stage = .Call { head, route, body, is_unread }
+        c.stage = .Call { ready: Box.new(Ready { head, route, body, is_unread }) }
         return .Offload
     }
     if route.kind is .Receives { return c.run_receiver(move head, route, hub, mut w, app) }
@@ -306,7 +316,8 @@ priv fn Conn.call(
 priv fn Conn.step_call(mut c: Conn, hub: Hub, mut w: Worker, app: (mut bxum.Router) -> () from {}) -> Step
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     if w.is_leading { return .Offload }
-    let .Call { head, route, body, is_unread } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let .Call { ready } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let Ready { head, route, body, is_unread } = ready.take()
     c.call(move head, move route, move body, is_unread, hub, mut w, app)
 }
 
@@ -342,7 +353,7 @@ priv fn Conn.respond(
     let is_connect = method is .Connect
     let req = bxum.Request.from_parts(method, move uri, version, move headers, move body)
     req.peer = c.peer
-    let res = timed(c.shard, route.index, hub, mut w, { => route.answer(mut req, app) })
+    let res = timed(c.shard, route.index, hub, mut w, { => route.run(mut req, app) })
     if res.headers.is_refused() { res = bxum.Response.new(.InternalServerError) }
     let closes = !keep_alive || hub.draining.load(.Acquire) || says_close(res.headers) || (is_connect && res.status.is_success())
     let end: ConnEnd = if is_unread { .Linger } else if closes { .Close } else { .KeepAlive }
@@ -352,7 +363,7 @@ priv fn Conn.respond(
             c.queue(bxum.Response.new(.ServiceUnavailable).with_header("retry-after", "1"), version, false, end, mut w)
             return .Go
         }
-        c.stage = .Open { res, route, req, version, end }
+        c.stage = .Open { stream: Box.new(Opening { res, route, req, version, end }) }
         return .Go
     }
     c.queue(move res, version, is_head, end, mut w)
@@ -403,6 +414,10 @@ priv fn Conn.queue(mut c: Conn, move res: bxum.Response, version: bxum.Version, 
     }
     c.out.clear()
     write_head(mut c.out, version, status, headers, framing, !(end is .KeepAlive), w.clock.date)
+    if c.body.len() <= COPIED_BODY && !c.body.is_empty() {
+        c.out.push_bytes(c.body)
+        c.body = []
+    }
     c.sent = 0
     c.stage = .Send { end }
 }
@@ -418,7 +433,13 @@ priv fn Conn.step_send(mut c: Conn, end: ConnEnd, hub: Hub, w: Worker) -> Step n
     let total = head + c.body.len()
     while c.sent < total {
         let body = c.body.view_of()
-        let part = if c.sent < head { c.wire.try_send2(c.out.view_of()[c.sent..], body) } else { c.wire.try_send2(body[c.sent - head..], []) }
+        let part = if body.is_empty() {
+            c.wire.try_send(c.out, c.sent)
+        } else if c.sent < head {
+            c.wire.try_send2(c.out.view_of()[c.sent..], body)
+        } else {
+            c.wire.try_send2(body[c.sent - head..], [])
+        }
         match part {
             .Bytes { count } => c.sent += count,
             .Blocked => {
@@ -439,7 +460,7 @@ priv fn Conn.step_send(mut c: Conn, end: ConnEnd, hub: Hub, w: Worker) -> Step n
         }
         close_file(std.mem.replace(mut c.file, .None))
     }
-    c.body = []
+    if !c.body.is_empty() { c.body = [] }
     match end {
         .Close => .Close,
         .Linger => c.start_linger(),
@@ -499,7 +520,8 @@ priv fn Conn.step_linger(mut c: Conn, left: u64) -> Step {
 priv fn Conn.step_open(mut c: Conn, hub: Hub, mut w: Worker, app: (mut bxum.Router) -> () from {}) -> Step
     needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
     if w.is_leading { return .Offload }
-    let .Open { res, route, req, version, end } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let .Open { stream } = std.mem.replace(mut c.stage, .Head { from: 0 }) else { return .Close }
+    let Opening { res, route, req, version, end } = stream.take()
     let step = c.run_stream(move res, route, mut req, version, end, hub, mut w, app)
     // The stream may have lasted for hours, and what came meanwhile was no event for it.
     refresh(mut w.clock)

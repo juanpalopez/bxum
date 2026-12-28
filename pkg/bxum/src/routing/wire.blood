@@ -220,6 +220,15 @@ pub fn Wire.try_send2(w: Wire, a: [u8], b: [u8]) -> SentPart needs { std.sys.Net
     }
 }
 
+/// Sends what `bytes` has after `from`, as much as the socket takes now.
+pub fn Wire.try_send(w: Wire, bytes: std.bytes.Bytes, from: u64) -> SentPart needs { std.sys.Net } {
+    let .Some(fd) = w.fd else { return .Closed }
+    match try std.sys.Net.send_from(fd, bytes, from) {
+        .Ok(count) => .Bytes { count },
+        .Err(e) => if e.kind is .WouldBlock { .Blocked } else { .Closed },
+    }
+}
+
 /// Sends a short message that an idle socket always has room for. Answers whether all of it went.
 pub fn Wire.send_now(w: Wire, bytes: [u8]) -> bool needs { std.sys.Net } {
     w.try_send2(bytes, []) == SentPart.Bytes { count: bytes.len() }

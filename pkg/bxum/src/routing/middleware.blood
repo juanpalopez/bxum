@@ -48,6 +48,7 @@ priv fn Router.wrap(
     let .Some(mark) = enter_layer(mut r, is_layer) else { return }
     if runs_middleware(r, is_layer) {
         let req = std.mem.replace(mut r.req, empty_request())
+        keep_uri(mut req)
         let out = middleware(mut req, { mut q => answer_inner(mut r, mut q, routes) })
         r.req = move req
         r.out = .Some(move out)
@@ -87,6 +88,7 @@ priv fn Router.wrap_with<S: ?Discard>(
     let .Some(mark) = enter_layer(mut r, is_layer) else { return }
     if runs_middleware(r, is_layer) {
         let req = std.mem.replace(mut r.req, empty_request())
+        keep_uri(mut req)
         let out = middleware(state, mut req, { mut q => answer_inner(mut r, mut q, routes) })
         r.req = move req
         r.out = .Some(move out)
@@ -101,6 +103,7 @@ priv fn Router.wrap_with<S: ?Discard>(
 pub fn Router.map_request(mut r: Router, f: (mut Request) -> Result<(), Response> from {}, routes: (mut Router) -> ()) {
     let .Some(mark) = enter_layer(mut r, true) else { return }
     if runs_middleware(r, true) {
+        keep_uri(mut r.req)
         match f(mut r.req) {
             .Ok(_) => routes(mut r),
             .Err(res) => { r.out = .Some(res) },

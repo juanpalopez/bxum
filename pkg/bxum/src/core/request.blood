@@ -72,6 +72,9 @@ pub fn Request.from_parts(method: Method, move uri: Uri, version: Version, move 
 /// What stands in for a request that is somewhere else.
 priv fn empty_request() -> Request { Request { uri: Uri { path: "" } } }
 
+/// Remembers the target before something that may change `req.uri`.
+priv fn keep_uri(mut req: Request) { if req.original is .None { req.original = .Some(req.uri.clone()) } }
+
 /// The target as the client sent it, before [[Router.nest]] took prefixes off.
 pub fn Request.original_uri(req: Request) -> Uri { match req.original { .Some(u) => u.clone(), .None => req.uri.clone() } }
 

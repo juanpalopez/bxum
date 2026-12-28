@@ -290,32 +290,48 @@ priv const FALLBACK_TAIL: str = "/{*fallback}"
 ///
 /// A successful answer to CONNECT has no body and no framing headers (RFC 9110 section 9.3.6).
 pub fn RouteMatch.answer(m: RouteMatch, mut req: Request, app: (mut Router) -> ()) -> Response from {} {
-    let body = BodyStream { wire: Wire {}, progress: BodyProgress { limit: m.body_limit } }
-    let out = m.answer_reading(mut req, mut body, app)
-    let BodyStream { wire, .. } = move body
+    let own = m.clone()
+    own.run(mut req, app)
+}
+
+/// [[RouteMatch.answer]] without a copy of `m`: `req` gets the captures and keeps them, for
+/// [[RouteMatch.stream]]. It works once.
+pub fn RouteMatch.run(mut m: RouteMatch, mut req: Request, app: (mut Router) -> ()) -> Response from {} {
+    let r = m.router(mut req)
+    r.incoming.limit = m.body_limit
+    app(mut r)
+    let out = r.take_out()
+    let Router { req: seen, want, wire, turn, .. } = move r
+    req = seen
+    m.place = want
+    release_turns(move turn)
     wire.forget()
+    finish_answer(req, mut out)
     out
 }
 
 /// [[RouteMatch.answer]] for a [[Router.receive]] route, whose handler reads `body`.
 pub fn RouteMatch.answer_reading(m: RouteMatch, mut req: Request, mut body: BodyStream, app: (mut Router) -> ()) -> Response from {} {
-    req.original = .Some(req.uri.clone())
-    let r = m.router(mut req)
+    let own = m.clone()
+    let r = own.router(mut req)
     std.mem.replace(mut r.wire, std.mem.replace(mut body.wire, Wire {})).forget()
     r.incoming = body.progress
     app(mut r)
     let out = r.take_out()
-    req = std.mem.replace(mut r.req, empty_request())
-    let Router { wire, incoming, turn, .. } = move r
+    let Router { req: seen, wire, incoming, turn, .. } = move r
+    req = seen
     release_turns(move turn)
     std.mem.replace(mut body.wire, move wire).forget()
     body.progress = incoming
-    if req.method is .Connect && out.status.is_success() {
-        out.headers.remove("content-length")
-        out.headers.remove("transfer-encoding")
-        if !(out.body is .Stream) { out.body = .Empty }
-    }
+    finish_answer(req, mut out)
     out
+}
+
+priv fn finish_answer(req: Request, mut out: Response) {
+    if !(req.method is .Connect) || !out.status.is_success() { return }
+    out.headers.remove("content-length")
+    out.headers.remove("transfer-encoding")
+    if !(out.body is .Stream) { out.body = .Empty }
 }
 
 /// Runs the streaming handler of the matched route on `wire`, and gives the wire back. `req` is the
@@ -332,18 +348,20 @@ pub fn RouteMatch.stream(m: RouteMatch, mut req: Request, move wire: Wire, app: 
 /// The router that runs what follows the head of an answer.
 priv fn streaming_router(m: RouteMatch, mut req: Request) -> Router {
     if req.original is .Some(u) { req.uri = u.clone() }
-    let r = m.router(mut req)
+    let own = m.clone()
+    let r = own.router(mut req)
     r.is_streaming = true
     r
 }
 
-priv fn RouteMatch.router(m: RouteMatch, mut req: Request) -> Router {
-    req.params = m.params.clone()
-    req.matched_path = m.pattern.clone()
+/// Moves the captures to `req`, which keeps them, and the place to the router, which gives it back.
+priv fn RouteMatch.router(mut m: RouteMatch, mut req: Request) -> Router {
+    if !m.params.is_empty() { req.params = std.mem.take(mut m.params) }
+    if m.pattern is .Some { req.matched_path = std.mem.take(mut m.pattern) }
     req.nested_path = .None
     Router {
         is_collecting: false,
-        want: m.place.clone(),
+        want: std.mem.replace(mut m.place, RoutePlace {}),
         miss: m.miss,
         is_fallback: m.is_fallback,
         allow: m.allow.clone(),
@@ -513,6 +531,7 @@ pub fn Router.nest(mut r: Router, prefix: str, routes: (mut Router) -> ()) {
     let outer = std.mem.replace(mut r.prefix, "")
     r.prefix = join_path(outer, prefix)
     if !r.is_collecting {
+        keep_uri(mut r.req)
         r.req.nested_path = .Some(r.prefix.clone())
         r.req.uri.path = strip_prefix(r.req.uri.path, prefix)
     }

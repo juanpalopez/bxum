@@ -41,7 +41,7 @@ pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.bytes()) }
 /// A response with `bytes` as its body and `content_type` unless that is empty.
 pub fn Response.of(move bytes: Vec<u8>, content_type: str) -> Response {
     let r = Response { body: .Bytes { bytes } }
-    if !content_type.is_empty() { r.headers.append("content-type", content_type) }
+    if !content_type.is_empty() { if is_field_value(content_type) { r.headers.append_checked("content-type", content_type.clone()) } else { r.headers.refuse() } }
     r
 }
 
