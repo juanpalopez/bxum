@@ -2,7 +2,7 @@
 
 A web framework for [Blood](https://blood-lang.org/), and a rewrite of [axum](https://github.com/tokio-rs/axum) in it: routing, extractors, responses, middleware, WebSockets, server-sent events, and the HTTP/1.1 server underneath. It uses Blood's standard library and nothing else.
 
-[Documentation](https://ryuzcorp.com/bxum/), with a page for every type and example.
+[Documentation](https://bxum.bloodpkgs.org/), with a page for every type and example.
 
 Needs Blood 0.0.25. Blood is an early pre-alpha and its cryptography is unaudited: keep bxum behind a reverse proxy, which also does TLS.
 
