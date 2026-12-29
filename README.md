@@ -57,8 +57,8 @@ Two of axum's crates have no counterpart. Blood has no re-exports, so a separate
 To use them, name each package in `package.blood`, all at the same version, with the access it asks for in its own `package.blood`:
 
 ```blood
-Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.5.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
-Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.5.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
+Dep { name: "bxum", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.6.0", path: "pkg/bxum" }, caps: [.Fs, .Net, .Scheduler] }
+Dep { name: "bxum.server", source: .Git { url: "https://github.com/ryuzcorp/bxum.git", tag: "v0.6.0", path: "pkg/server" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio] }
 ```
 
 ## How an app works
@@ -149,7 +149,7 @@ Live props and Precognition are not covered.
 
 ## The server
 
-Each CPU has a worker that waits on its share of the connections and runs their handlers itself, so a request never changes threads. Idle connections and slow clients cost a few kilobytes and no thread. When a handler blocks, another worker takes over the connections that wait behind it within a few milliseconds, and the server runs that route on workers of their own from then on, until it is quick again. The pool grows up to 250 workers for that. `bxum.server.ServeConfig` has the limits and timeouts.
+Each CPU has a worker that waits on its share of the connections and runs their handlers itself, so a quick request never changes threads. Idle connections and slow clients cost a few kilobytes and no thread. When a handler blocks, another worker takes over the connections that wait behind it within a few milliseconds, and the server runs that route on workers of their own from then on, until it is quick again. The pool grows up to 250 workers for that. `bxum.server.ServeConfig` has the limits and timeouts.
 
 A stream, a tunnel or a streamed upload keeps a worker for as long as it is open. That is the price of blocking handlers: by default 249 less one for each CPU may be open at once, and more get a 503.
 
