@@ -3,7 +3,13 @@ namespace bxum
 
 /// How a request body is framed.
 @derive(Copy, Eq, Show)
-pub enum BodyFraming { Empty, Length { len: u64 }, Chunked }
+pub enum BodyFraming {
+    Empty,
+    Length { len: u64 },
+    Chunked,
+    /// It ends where the wire does: a host that is no server unframes a body without a length itself.
+    UntilEnd,
+}
 
 /// Why a request body could not be read.
 @derive(Copy, Eq, Show)

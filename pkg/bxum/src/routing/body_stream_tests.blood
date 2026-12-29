@@ -1,0 +1,16 @@
+namespace bxum
+
+test "a body without a length ends where its wire does, or at the limit" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let body = BodyStream.incoming(Wire.of_bytes(b"hello"), .UntilEnd, 5, 0, false)
+        let got = std.bytes.Bytes.new()
+        assert body.read(mut got) ?? false
+        assert !(body.read(mut got) ?? true)
+        assert got.view_of() == b"hello" && body.is_done()
+        body.into_wire().forget()
+
+        let long = BodyStream.incoming(Wire.of_bytes(b"hello!"), .UntilEnd, 5, 0, false)
+        assert (try long.read(mut got)) is .Err(_)
+        long.into_wire().forget()
+    }
+}

@@ -71,6 +71,14 @@ priv fn BodyStream.take_piece(mut b: BodyStream, mut into: std.bytes.Bytes) fail
         b.progress.is_done = b.progress.got == len
         return
     }
+    if b.progress.framing is .UntilEnd {
+        let count = b.wire.inbox().len()
+        if count > b.progress.limit - b.progress.got { fail body_too_large() }
+        into.push_bytes(b.wire.inbox())
+        b.wire.consume(count)
+        b.progress.got += count
+        return
+    }
     let chunks = b.progress.chunks
     let room = b.progress.limit.saturating_sub(b.progress.got)
     let used = match try chunks.feed(b.wire.inbox(), mut into, before.saturating_add(room)) {
@@ -91,7 +99,7 @@ priv fn BodyStream.wait_for_more(mut b: BodyStream) needs { std.sys.Net, std.sys
     }
     match b.wire.try_fill(65_536) {
         .Bytes => {},
-        .Closed => fail body_broke_off(),
+        .Closed => if b.progress.framing is .UntilEnd { b.progress.is_done = true } else { fail body_broke_off() },
         .Blocked => if b.wire.wait_readable(deadline_after(b.progress.timeout_ns)) != .Some(true) {
             fail Rejection.new(.BodyTimeout, "Failed to read the request body: the client sent nothing for too long")
         },

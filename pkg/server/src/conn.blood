@@ -253,7 +253,7 @@ priv fn Conn.step_head(mut c: Conn, from: u64, hub: Hub, mut w: Worker, app: (mu
                 return c.call(move head, move route, .Ready { bytes }, false, hub, mut w, app)
             }
         },
-        .Chunked => {},
+        .Chunked | .UntilEnd => {},
     }
     if head.expect_continue && c.wire.inbox().is_empty() && !c.wire.send_now(b"HTTP/1.1 100 Continue\r\n\r\n") { return .Close }
     c.deadline = deadline_from(w, hub.config.body_timeout)
