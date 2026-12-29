@@ -7,7 +7,7 @@ pub struct Html { pub text: str }
 impl IntoResponse for Html {
     fn into_response(move x: Html) -> Response {
         let Html { text } = move x
-        Response.of(std.text.into_bytes(move text).into_vec(), "text/html; charset=utf-8")
+        typed_response(std.text.into_bytes(move text).into_vec(), "text/html; charset=utf-8")
     }
 }
 

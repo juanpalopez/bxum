@@ -41,8 +41,15 @@ pub fn Response.text(r: Response) -> str { std.text.from_utf8_lossy(r.bytes()) }
 /// A response with `bytes` as its body and `content_type` unless that is empty.
 pub fn Response.of(move bytes: Vec<u8>, content_type: str) -> Response {
     let r = Response { body: .Bytes { bytes } }
-    if !content_type.is_empty() { if is_field_value(content_type) { r.headers.append_checked("content-type", content_type.clone()) } else { r.headers.refuse() } }
+    if !content_type.is_empty() { r.headers.append("content-type", content_type) }
     r
+}
+
+/// [[Response.of]] for a content type that this package wrote down.
+priv fn typed_response(move bytes: Vec<u8>, move content_type: str) -> Response {
+    let headers = HeaderMap.new()
+    headers.append_checked("content-type", move content_type)
+    Response { headers, body: .Bytes { bytes } }
 }
 
 /// Any type a handler may return.
@@ -56,11 +63,11 @@ impl IntoResponse for Response { fn into_response(move x: Response) -> Response 
 impl IntoResponse for () { fn into_response(move _x: ()) -> Response { Response {} } }
 
 impl IntoResponse for str {
-    fn into_response(move x: str) -> Response { Response.of(std.text.into_bytes(move x).into_vec(), "text/plain; charset=utf-8") }
+    fn into_response(move x: str) -> Response { typed_response(std.text.into_bytes(move x).into_vec(), "text/plain; charset=utf-8") }
 }
 
 impl IntoResponse for Vec<u8> {
-    fn into_response(move x: Vec<u8>) -> Response { Response.of(move x, "application/octet-stream") }
+    fn into_response(move x: Vec<u8>) -> Response { typed_response(move x, "application/octet-stream") }
 }
 
 impl IntoResponse for StatusCode { fn into_response(move x: StatusCode) -> Response { Response { status: x } } }

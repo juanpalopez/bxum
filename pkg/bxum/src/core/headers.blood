@@ -43,17 +43,12 @@ pub fn HeaderMap.append(mut h: HeaderMap, name: str, value: str) {
         h.refused = true
         return
     }
-    h.append_checked(name.clone(), value.clone())
+    h.append_checked(std.text.ascii_lower_str(name), value.clone())
 }
 
-/// [[HeaderMap.append]] for a field that is known to pass [[is_field_name]] and [[is_field_value]].
-pub fn HeaderMap.append_checked(mut h: HeaderMap, move name: str, move value: str) {
-    let has_upper = false
-    for i in 0..name.len() { has_upper = has_upper || is_upper(name.byte(i)) }
-    h.fields.push(Header { name: if has_upper { std.text.ascii_lower_str(name) } else { name }, value })
-}
-
-priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+/// [[HeaderMap.append]] for a field that is known to pass [[is_field_name]], in lower case, and
+/// [[is_field_value]].
+pub fn HeaderMap.append_checked(mut h: HeaderMap, move name: str, move value: str) { h.fields.push(Header { name, value }) }
 
 /// Makes room for `count` more fields.
 pub fn HeaderMap.reserve(mut h: HeaderMap, count: u64) { h.fields.reserve(count) }
@@ -83,8 +78,8 @@ pub fn is_token_byte(b: u8) -> bool {
 /// Whether `value` can be sent as a field value: no control bytes except tab.
 pub fn is_field_value(value: [u8]) -> bool {
     // Without a way out of the loop, so that it runs on many bytes at once.
-    let bad: u64 = 0
-    for b in value { bad += if (b < 32 && b != '\t') || b == 127 { 1 } else { 0 } }
+    let bad: u8 = 0
+    for b in value { bad |= if (b < 32 && b != '\t') || b == 127 { 1 } else { 0 } }
     bad == 0
 }
 

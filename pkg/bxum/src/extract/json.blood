@@ -25,7 +25,7 @@ impl<T: std.Json> FromRequest for Json<T> {
 
 impl<T: std.Json> IntoResponse for Json<T> {
     fn into_response(move x: Json<T>) -> Response {
-        Response.of(std.text.into_bytes(std.json.encode(x.value)).into_vec(), "application/json")
+        typed_response(std.text.into_bytes(std.json.encode(x.value)).into_vec(), "application/json")
     }
 }
 
